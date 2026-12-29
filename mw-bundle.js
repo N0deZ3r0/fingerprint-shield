@@ -1816,7 +1816,22 @@
 
 
 
-        if (typeof orig === 'function') {
+
+
+
+
+
+
+
+
+
+
+        var _intlProto = false;
+        try {
+            var _tg = ctor.prototype ? Object.getOwnPropertyDescriptor(ctor.prototype, Symbol.toStringTag) : null;
+            _intlProto = !!(_tg && typeof _tg.value === 'string' && _tg.value.indexOf('Intl.') === 0);
+        } catch (eTg) {}
+        if (typeof orig === 'function' && !_intlProto) {
             try {
                 var _cp = ctor.prototype;
                 var _cd = _cp ? Object.getOwnPropertyDescriptor(_cp, 'constructor') : null;
@@ -13119,7 +13134,9 @@ if (!_STEALTH)     (function() {
             }
 
 
-            _M.nsOf = function (th) { return th ? _nns.get(th) : undefined; };
+
+
+
             _M.reg = function (f, str) { try { _nns.set(f, str); } catch (e) {} };
             return _M;
         }
@@ -15994,8 +16011,14 @@ if (!_STEALTH)     (function() {
                         return Reflect.get(t, p, rc);
                     }
                 });
+
+
+
+
                 try {
-                    var cd = proto ? Object.getOwnPropertyDescriptor(proto, 'constructor') : null;
+                    var tg = proto ? Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag) : null;
+                    var intl = !!(tg && typeof tg.value === 'string' && tg.value.indexOf('Intl.') === 0);
+                    var cd = proto && !intl ? Object.getOwnPropertyDescriptor(proto, 'constructor') : null;
                     if (cd && ('value' in cd) && cd.configurable && (cd.value === src || cd.value === inner)) {
                         cd.value = px;
                         Object.defineProperty(proto, 'constructor', cd);

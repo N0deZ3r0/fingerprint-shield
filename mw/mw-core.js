@@ -1162,7 +1162,22 @@
         // set by hand in mw-timezone-screen.js. Relinked here, keeping the attributes,
         // when it still points at the constructor being replaced (or a previous mask of
         // it, which is what `orig` is when a second module wraps the same constructor).
-        if (typeof orig === 'function') {
+        //
+        // EXCEPT the Intl constructors. V8 words an Intl method's incompatible-receiver error
+        // from the receiver's `constructor` — "#<DateTimeFormat>" only when that is a real
+        // JSFunction, "[object Intl.DateTimeFormat]" otherwise — and this mask is a Proxy.
+        // Relinked, Intl.DateTimeFormat.prototype.format read on the prototype (or on
+        // Object.create of it, or a Proxy of an instance) said the second; CI's accessor
+        // receivers suite caught it on 30 rows, window and worker. A Proxy cannot be both
+        // `=== Intl.DateTimeFormat` and a JSFunction, so for Intl the link stays as 2.5.42
+        // had it, pointing at the native, and the error text stays the platform's.
+        // Blink interfaces (MutationObserver, FontFace) word theirs without the receiver.
+        var _intlProto = false;
+        try {
+            var _tg = ctor.prototype ? Object.getOwnPropertyDescriptor(ctor.prototype, Symbol.toStringTag) : null;
+            _intlProto = !!(_tg && typeof _tg.value === 'string' && _tg.value.indexOf('Intl.') === 0);
+        } catch (eTg) {}
+        if (typeof orig === 'function' && !_intlProto) {
             try {
                 var _cp = ctor.prototype;
                 var _cd = _cp ? Object.getOwnPropertyDescriptor(_cp, 'constructor') : null;

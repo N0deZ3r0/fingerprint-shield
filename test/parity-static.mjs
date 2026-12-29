@@ -240,6 +240,11 @@ assert(/var _PATCH_MARK = '([^']+)'/.test(workers), 'worker patch marker is a na
 // bare function expression assigned to any property is a finding. The one allowed target
 // is MW.* — that is __AFP_MW__, the internal registry mw-cleanup.js deletes before the
 // page runs, so nothing there is reachable from a page.
+//
+// And _M.* in mw/mw-workers.js only: _M is the worker payload's mask, a `var` of the IIFE
+// the payload is wrapped in ('(function(){try{' in _buildPatchCode), so a helper hung on it
+// is as unreachable as MW.*. The wrapper is asserted here too, so this exemption cannot
+// outlive the thing that justifies it.
 {
   const files = fs.readdirSync(path.join(root, 'mw')).filter((f) => f.endsWith('.js'));
   assert(files.length >= 10, `scanning mw/ (${files.length} files)`);
@@ -250,9 +255,11 @@ assert(/var _PATCH_MARK = '([^']+)'/.test(workers), 'worker patch marker is a na
       const code = line.trim();
       if (code.startsWith('//') || code.startsWith('*') || code.startsWith('/*')) return;
       const m = /(\w+)((?:\.\w+)+|\[[^\]]+\])\s*=\s*function\s*[(*]/.exec(code);
-      if (m && m[1] !== 'MW') naked.push(`mw/${f}:${i + 1}  ${code.slice(0, 72)}`);
+      if (m && m[1] !== 'MW' && !(m[1] === '_M' && f === 'mw-workers.js')) naked.push(`mw/${f}:${i + 1}  ${code.slice(0, 72)}`);
     });
   }
+  assert(workers.includes("'(function(){try{',") && workers.includes("'var _M=(' + _maskShim.toString() + ')();'"),
+    'the worker payload still opens an IIFE and declares _M inside it — what lets _M.* be exempt above');
   assert(naked.length === 0,
     'no unmasked function is assigned to a property in mw/' + (naked.length ? '\n       ' + naked.join('\n       ') : ''));
 

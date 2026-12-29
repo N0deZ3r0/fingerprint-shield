@@ -920,9 +920,11 @@
                 _nns.set(px, ns);
                 return px;
             }
-            // For the constructor mask (_mcShim), which needs the same per-function names.
-            // Properties on _M itself are safe: _M is a local of the injected IIFE.
-            _M.nsOf = function (th) { return th ? _nns.get(th) : undefined; };
+            // For the constructor mask (_mcShim): it registers each proxy it makes, so that
+            // proxy's toString answers for it the way _M's own do. A property on _M is not
+            // something a page can reach — _M is a local of the injected IIFE (the payload
+            // opens with '(function(){try{') — which is why test/parity-static.mjs allows
+            // _M.* in this file alongside MW.*.
             _M.reg = function (f, str) { try { _nns.set(f, str); } catch (e) {} };
             return _M;
         }
@@ -3797,8 +3799,14 @@
                         return Reflect.get(t, p, rc);
                     }
                 });
+                // Not for Intl: V8 words an Intl method's incompatible-receiver error from the
+                // receiver's `constructor`, and only a real JSFunction there gives
+                // "#<DateTimeFormat>" — a Proxy gives "[object Intl.DateTimeFormat]". Same
+                // exception as _mnCtor in mw/mw-core.js.
                 try {
-                    var cd = proto ? Object.getOwnPropertyDescriptor(proto, 'constructor') : null;
+                    var tg = proto ? Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag) : null;
+                    var intl = !!(tg && typeof tg.value === 'string' && tg.value.indexOf('Intl.') === 0);
+                    var cd = proto && !intl ? Object.getOwnPropertyDescriptor(proto, 'constructor') : null;
                     if (cd && ('value' in cd) && cd.configurable && (cd.value === src || cd.value === inner)) {
                         cd.value = px;
                         Object.defineProperty(proto, 'constructor', cd);

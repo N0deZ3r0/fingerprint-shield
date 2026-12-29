@@ -329,10 +329,19 @@ function load(src) {
     const vs = speechSynthesis.getVoices();
     if (vs && vs.length) {
       const v0 = vs[0];
-      const dd = Object.getOwnPropertyDescriptor(v0, 'default');
-      const nd = Object.getOwnPropertyDescriptor(v0, 'name');
-      t('voice "default" getter named like native (get default)', !!dd && dd.get.name === 'get default', dd ? dd.get.name : 'none');
-      t('voice "name" getter named like native (get name)', !!nd && nd.get.name === 'get name', nd ? nd.get.name : 'none');
+      // Read off the PROTOTYPE, as connection.onchange above: in stock Chromium a voice
+      // has no own properties and its accessors live on SpeechSynthesisVoice.prototype.
+      // The spoofed voices used to carry own getters — an own-property lie this check
+      // was reading as the thing to verify; since MW.installVoices they are real
+      // SpeechSynthesisVoice objects answered through the prototype's getters.
+      const VP = Object.getPrototypeOf(v0);
+      t('voice accessors live on SpeechSynthesisVoice.prototype, not on the voice',
+        VP === SpeechSynthesisVoice.prototype && Object.getOwnPropertyNames(v0).length === 0,
+        'own=' + JSON.stringify(Object.getOwnPropertyNames(v0)));
+      const dd = Object.getOwnPropertyDescriptor(VP, 'default');
+      const nd = Object.getOwnPropertyDescriptor(VP, 'name');
+      t('voice "default" getter named like native (get default)', !!(dd && dd.get) && dd.get.name === 'get default', dd && dd.get ? dd.get.name : 'none');
+      t('voice "name" getter named like native (get name)', !!(nd && nd.get) && nd.get.name === 'get name', nd && nd.get ? nd.get.name : 'none');
       t('voice values readable', v0.name === 'Microsoft Kaia - Estonian' && v0.default === true,
         v0.name + ' / default=' + v0.default);
     } else { L.push('SKIP  getVoices empty'); }

@@ -58,7 +58,11 @@ const manifest = read('manifest.json');
 assert(nav.includes('iframe-full-parity'), 'iframe-full-parity');
 assert(nav.includes('_patchFrameNavScreen'), '_patchFrameNavScreen');
 assert(nav.includes('BatteryManager'), 'iframe battery');
-assert(nav.includes('speechVoices'), 'iframe speech');
+// A frame's voices come from the window's own installer since the frame path stopped
+// carrying a second copy: mw-navigator.js calls MW.installVoices(win), and the installer
+// (mw-canvas-audio.js) is what reads the profile's speechVoices.
+assert(nav.includes('MW.installVoices(win)') &&
+  read('mw/mw-canvas-audio.js').includes('_prof().speechVoices'), 'iframe speech');
 assert(workers.includes('stealth-worker-parity'), 'stealth-worker-parity');
 assert(workers.includes('_stealthParityOnly'), '_stealthParityOnly');
 assert(!/if\s*\(\s*_sm\s*\)\s*return\s*;/.test(workers), 'no stealth early-return');
