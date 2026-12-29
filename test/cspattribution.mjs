@@ -51,6 +51,24 @@
  * 127.0.0.1 share one entry, and the blob-refusing half would poison the other. Measured:
  * running them on one host reports the permissive origin as refusing blob: workers and its
  * worker leaking the host's machine, which is a rig artefact and looks exactly like a bug.
+ *
+ * PART 6 is the same question asked of a Permissions-Policy record instead of a CSP one —
+ * [FIX bluetooth-violation-named-our-file] in mw/mw-navigator.js, reported from twitch.tv:
+ *
+ *   Permissions policy violation: bluetooth is not allowed in this document.
+ *     mw-bundle.js:5552 (getAvailability)
+ *
+ * Measured with Chromium 151 on Windows, one page served `Permissions-Policy: bluetooth=()`
+ * calling getAvailability() from its own inline script, and again in a cross-origin iframe
+ * embedded without allow="bluetooth" (twitch's shape):
+ *
+ *   clean            violation  source: http://127.0.0.1:<port>/bt-pp (7)
+ *   before the fix   violation  source: chrome-extension://<id>/mw-bundle.js (5552)
+ *   after the fix    violation  source: http://127.0.0.1:<port>/bt-pp (7)
+ *
+ * with getAvailability() resolving false in all three. Chromium has no Web Bluetooth on
+ * Linux (see test/all.mjs, WINDOWS_HOST), so there the part reports itself skipped rather
+ * than passing on a page where nothing could have been attributed to anyone.
  */
 import { chromium } from 'playwright';
 import { createServer } from 'node:http';
@@ -180,6 +198,17 @@ try {
 } catch (e) { window.__res.worker = 'threw'; }
 </script>`;
 
+// PART 6: a document that is not allowed Bluetooth. The page asks for availability itself;
+// the browser answers false and writes a violation from the stack of whoever called the
+// native. That has to be the page's own line, as it is in a clean browser.
+const PAGE6 = `<!doctype html><meta charset=utf-8><title>bluetooth policy</title><body><script>
+window.__res = { hc: navigator.hardwareConcurrency, bt: typeof navigator.bluetooth, avail: 'pending' };
+if (navigator.bluetooth) {
+  navigator.bluetooth.getAvailability().then(function (v) { window.__res.avail = v; },
+    function (e) { window.__res.avail = 'rejected ' + e.name; });
+}
+</script>`;
+
 // One server, two hostnames — see the note in the header about per-hostname bookkeeping.
 const server = createServer((q, r) => {
   const permissive = String(q.headers.host || '').startsWith('localhost');
@@ -204,6 +233,11 @@ const server = createServer((q, r) => {
   if (q.url.split('?')[0] === '/tt') {
     r.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
                        'content-security-policy': CSP_TT_ALLOWLIST }).end(PAGE4);
+    return;
+  }
+  if (q.url.split('?')[0] === '/bt') {
+    r.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+                       'permissions-policy': 'bluetooth=()' }).end(PAGE6);
     return;
   }
   if (q.url.split('?')[0] === '/pp') {
@@ -234,7 +268,15 @@ async function measure(withExt, host = '127.0.0.1', path = '/', visitFirst = nul
     // Permissions-Policy violations reach nobody but the console, so they are collected
     // here rather than by the in-page securitypolicyviolation listener.
     const consoleMsgs = [];
-    page.on('console', (m) => consoleMsgs.push(m.text()));
+    // Where each record points, for PART 6: a Permissions-Policy violation carries the same
+    // TEXT in both browsers, and only its location says whose frame was on top.
+    const consoleAt = [];
+    page.on('console', (m) => {
+      consoleMsgs.push(m.text());
+      let at = '';
+      try { at = String((m.location() || {}).url || ''); } catch (e) {}
+      consoleAt.push(m.text() + ' @ ' + at);
+    });
     // Two loads on purpose. background.js learns "this origin refuses blob: workers" from
     // the response headers of the FIRST one; the second is the steady state a user is in on
     // youtube.com, and it is the state in which the wrapper knows up front that it can only
@@ -272,6 +314,7 @@ async function measure(withExt, host = '127.0.0.1', path = '/', visitFirst = nul
       if (consoleMsgs.length === seen) quiet++; else { quiet = 0; seen = consoleMsgs.length; }
     }
     out.console = consoleMsgs.slice();
+    out.consoleAt = consoleAt.slice();
     return out;
   } finally {
     await ctx.close();
@@ -293,6 +336,8 @@ const tsOurs = await measure(true, '127.0.0.1', '/ts');
 // The same origin seen strict, then loose, then strict again — the shape claude.ai has and
 // the reason the Turnstile fix did not take on the real site at first.
 const stickyOurs = await measure(true, '127.0.0.1', '/ts', ['/loose', '/ts']);
+const btClean = await measure(false, '127.0.0.1', '/bt');
+const btOurs = await measure(true, '127.0.0.1', '/bt');
 server.close();
 
 for (const [label, r] of [['clean', clean], ['ours', ours]]) {
@@ -473,6 +518,34 @@ ok(stickyOurs.res.worker !== 'dead' && stickyOurs.res.worker !== 'threw',
   `a permissive sibling route does not erase the restriction (worker=${stickyOurs.res.worker})`);
 ok(String(stickyOurs.res.worker) === String(tsClean.res.worker),
   `and the page still behaves as it does without us (${stickyOurs.res.worker} vs ${tsClean.res.worker})`);
+
+// ── PART 6: bluetooth=() ───────────────────────────────────────────────────────
+// [FIX bluetooth-violation-named-our-file] See the header. The record is the page's; only
+// the frame on top of it is in question, so the count must match clean AND no record may
+// point into the extension. Suppressing the page's violation would pass the second check
+// and fail the first.
+const btViol = (r) => (r.consoleAt || []).filter((m) => /bluetooth is not allowed/i.test(m));
+console.log('');
+console.log('=== bluetooth=() === clean avail=' + btClean.res.avail + ' ours avail=' + btOurs.res.avail);
+for (const m of btViol(btOurs)) console.log('  ours violation   ' + m.slice(0, 140));
+for (const m of btViol(btClean)) console.log('  clean violation  ' + m.slice(0, 140));
+if (btClean.res.bt !== 'object' || btViol(btClean).length === 0) {
+  console.log('  SKIP: no Web Bluetooth in this browser (Chromium has none on Linux) — ' +
+    'nothing to attribute, so nothing is asserted');
+} else {
+  ok(btOurs.res.hc === 8 && btClean.res.hc !== 8,
+    `bluetooth page: the extension is patching it (ours=${btOurs.res.hc}, clean=${btClean.res.hc})`);
+  ok(btViol(btOurs).length === btViol(btClean).length,
+    `bluetooth=(): the page sees as many violations as in a clean browser ` +
+    `(ours ${btViol(btOurs).length}, clean ${btViol(btClean).length})`);
+  const btNamed = btViol(btOurs).filter((m) => /chrome-extension:/i.test(m));
+  ok(btNamed.length === 0,
+    'bluetooth=(): no violation points into the extension' +
+    (btNamed.length ? ` — ${btNamed.join('; ')}` : ''));
+  ok(btOurs.res.avail === btClean.res.avail,
+    `bluetooth=(): getAvailability answers as a clean browser does ` +
+    `(ours ${btOurs.res.avail}, clean ${btClean.res.avail})`);
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

@@ -335,7 +335,7 @@
                 } else if (wv.indexOf('amd') !== -1 || wv.indexOf('ati') !== -1) {
                     v = 'amd'; a = a || '';
                 } else {
-                    v = 'intel'; a = a || 'xe-lpg';
+                    v = 'intel'; a = a || 'gen-12lp';
                 }
             }
             return {
@@ -620,7 +620,13 @@
         // so `_P().hwAv1Decode === false` is already known here and no profile is read.
         // The native promise is chained rather than replaced, and a rejection keeps the
         // engine's error with our frames removed — the same rule _webglShim applies.
-        function _mcShim(_M) {
+        // [FIX av1-shim-was-shadowed] This function used to be called _mcShim — the SAME
+        // name as the constructor-mask builder further down, and both are declarations in
+        // one block of a sloppy-mode file, so the later one silently won. Both emit sites
+        // serialised the constructor mask: the AV1 edit never reached a worker, and a page
+        // reading decodingInfo for av01 got powerEfficient true there and false in the
+        // window — the split this shim exists to remove.
+        function _mediaCapsShim(_M) {
             try {
                 if (typeof MediaCapabilities === 'undefined' || !MediaCapabilities.prototype) return;
                 var mp = MediaCapabilities.prototype, o = mp.decodingInfo;
@@ -748,8 +754,12 @@
                     try {
                         var d = Object.getOwnPropertyDescriptor(proto, key);
                         if (!d || typeof d.get !== 'function') return;
+                        // [FIX gpuadapterinfo-answered-any-receiver] As in the window
+                        // (mw/mw-navigator.js): the native getter runs first, for its brand
+                        // check, so get.call({}) throws "Illegal invocation" here too.
+                        var nat = d.get;
                         Object.defineProperty(proto, key, {
-                            get: _M(({ [key]: function () { return read(this); } })[key], true),
+                            get: _M(({ [key]: function () { nat.call(this); return read(this); } })[key], true),
                             set: undefined,
                             enumerable: d.enumerable,
                             configurable: d.configurable
@@ -777,12 +787,17 @@
         // perfectly quiet console. dev-workerpayload.html now compiles the emitted script
         // so that failure is loud; this makes the source lintable as well.
         // Returns _M rather than declaring it: the generated code reads
-        // `var _M=(<this function>)();`, so _nfs/_nts/_sfu/_ownf/_fixst/_tgtf stay inside
+        // `var _M=(<this function>)();`, so _nns/_nts/_sfu/_ownf/_fixst/_tgtf stay inside
         // the closure instead of becoming variables of the injected IIFE.
         // Port of _mn from mw/mw-core.js — the long commentary there explains why each
         // trap is shaped this way; this is the same logic, not a simplification.
         function _maskShim() {
-            var _nfs = new WeakSet();
+            // [FIX worker-tostring-answered-with-its-own-name] A WeakSet answered "is this
+            // one of ours" and the caller then printed ITS OWN string, so
+            //   getterA.toString.call(getterB)  →  "function get A() …"
+            // where the window (see _nativeNs in mw/mw-core.js) and a clean browser say B.
+            // The map keeps each masked function's own string instead.
+            var _nns = new WeakMap();
             var _nts = Function.prototype.toString;
             var _sfu = (function () {
                 try {
@@ -829,20 +844,26 @@
                 }
                 var fts = new Proxy(_nts, {
                     apply: function (t, th, a) {
-                        if (th === px || (th && _nfs.has(th))) return ns;
+                        if (th === px) return ns;
+                        var o = th ? _nns.get(th) : undefined;
+                        if (o !== undefined) return o;
                         return _nts.call(th);
                     },
                     get: function (t, p) {
                         if (p === 'name') return 'toString';
                         if (p === 'length') return 0;
-                        if (p === 'toString') {
-                            return function toString() { return 'function toString() { [native code] }'; };
-                        }
+                        // [FIX tostring-of-tostring-leaked-source] A fresh plain function
+                        // here printed OUR SOURCE one level further down —
+                        //   fn.toString.toString.toString()
+                        //   → "function toString() { return 'function toString() …'; }"
+                        // and was a new object on every read. Natively fn.toString IS
+                        // Function.prototype.toString, whose own toString is itself.
+                        if (p === 'toString') return fts;
                         if (p === 'arguments' || p === 'caller') _thr();
                         return Reflect.get(t, p);
                     }
                 });
-                try { _nfs.add(fts); } catch (e) {}
+                try { _nns.set(fts, 'function toString() { [native code] }'); } catch (e) {}
                 px = new Proxy(_tgtf(nm), {
                     apply: function (t, th, a) { return Reflect.apply(f, th, a); },
                     construct: function () { throw new TypeError(nm + ' is not a constructor'); },
@@ -885,12 +906,24 @@
                         }
                         try { return Reflect.setPrototypeOf(t, V); } catch (e) { return false; }
                     },
-                    defineProperty: function () { return false; },
-                    deleteProperty: function () { return false; }
+                    // [FIX worker-traps-refused-what-a-native-function-allows] The window's
+                    // _mn forwards these two to its private target (same-named FIX in
+                    // mw/mw-core.js — CreepJS's "failed at define properties" probe); this
+                    // port still refused both, so Object.defineProperty threw here only.
+                    defineProperty: function (t, p, d) {
+                        try { return Reflect.defineProperty(t, p, d); } catch (e) { return false; }
+                    },
+                    deleteProperty: function (t, p) {
+                        try { return Reflect.deleteProperty(t, p); } catch (e) { return false; }
+                    }
                 });
-                _nfs.add(px);
+                _nns.set(px, ns);
                 return px;
             }
+            // For the constructor mask (_mcShim), which needs the same per-function names.
+            // Properties on _M itself are safe: _M is a local of the injected IIFE.
+            _M.nsOf = function (th) { return th ? _nns.get(th) : undefined; };
+            _M.reg = function (f, str) { try { _nns.set(f, str); } catch (e) {} };
             return _M;
         }
 
@@ -913,41 +946,10 @@
         // lexically inside the generated IIFE where this text is placed.
         // Verified end to end by dev-worker-patch.html, which drives the real Worker
         // override rather than re-implementing the build.
-        function _intlShim(L, _M) {
+        function _intlShim(L, _M, _MC) {
             try {
-                // Port of _mnCtor from mw/mw-core.js: construct trap through
-                // Reflect.construct preserving new.target, toString/name/length from the
-                // ORIGINAL constructor, toString not an own property.
-                function _MC(ctor, nm, len) {
-                    var ns = 'function ' + nm + '() { [native code] }';
-                    // [FIX ctor-fakeToString-leaked-its-own-source] a plain function does
-                    // not mask itself and String(Ctor.toString) handed back our source.
-                    var fts = _M(({ toString: function toString() { return ns; } }).toString);
-                    var don = function () {};
-                    var px = new Proxy(don, {
-                        construct: function (_t, a, nt) { return Reflect.construct(ctor, a, nt === px ? ctor : nt); },
-                        apply: function (_t, th, a) { return Reflect.apply(ctor, th, a); },
-                        get: function (_t, p) {
-                            if (p === 'toString') return fts;
-                            if (p === 'prototype') return ctor.prototype;
-                            if (p === 'name') return nm;
-                            if (p === 'length') return len;
-                            return Reflect.get(ctor, p, ctor);
-                        },
-                        getOwnPropertyDescriptor: function (_t, p) {
-                            if (p === 'toString') return undefined;
-                            if (p === 'length') return { value: len, writable: false, enumerable: false, configurable: true };
-                            return Reflect.getOwnPropertyDescriptor(ctor, p);
-                        },
-                        ownKeys: function () { return Reflect.ownKeys(ctor).filter(function (k) { return k !== 'toString'; }); },
-                        has: function (_t, p) { return p === 'toString' || Reflect.has(ctor, p); },
-                        getPrototypeOf: function () { return Reflect.getPrototypeOf(ctor); },
-                        setPrototypeOf: function () { return false; },
-                        defineProperty: function (_t, p, d) { return Reflect.defineProperty(ctor, p, d); },
-                        deleteProperty: function () { return false; }
-                    });
-                    return px;
-                }
+                // The constructor mask is the shared one (_mcShim) — see the FIX there.
+                var _LEG = { Collator: 1, DateTimeFormat: 1, NumberFormat: 1 };
                 // [FIX worker-tolocale-length] toLocaleString(loc,opts) reported .length 2
                 // while the native has both parameters optional → 0. Defaults fix it.
                 var _n = Number.prototype.toLocaleString;
@@ -974,10 +976,16 @@
                         if (!O) return;
                         var ro = O.prototype.resolvedOptions;
                         var C = function (loc, opts) {
+                            // [FIX worker-intl-ignored-new] Only the three legacy services
+                            // may be called without `new`; the rest throw "Constructor
+                            // Intl.X requires 'new'", which the native call reproduces.
+                            // And new.target is passed on, so `class S extends
+                            // Intl.NumberFormat` builds an S, as it does natively.
+                            if (!new.target && !_LEG[name]) return O.apply(this, arguments);
                             var f = Array.isArray(loc) ? loc[0] : loc;
                             var d = (loc == null || loc === '');
                             var own = d || (typeof f === 'string' && f.toLowerCase() === String(L).toLowerCase());
-                            var i = Reflect.construct(O, [d ? L : loc, opts], C);
+                            var i = Reflect.construct(O, [d ? L : loc, opts], new.target || C);
                             if (own) { try { _IW.add(i); } catch (e2) {} }
                             return i;
                         };
@@ -990,8 +998,7 @@
                         // function C: String(Intl.DateTimeFormat) leaked our source and
                         // .name was 'C'. _MC gives every one of them the native shape,
                         // with .length from the ORIGINAL (ListFormat 0, DisplayNames 2, …).
-                        Intl[name] = _MC(C, name, O.length);
-                        Intl[name].prototype = O.prototype;
+                        Intl[name] = (typeof _MC === 'function') ? _MC(C, name, O.length, O.prototype, O) : C;
                         O.prototype.resolvedOptions = _M(function resolvedOptions() {
                             // 'use strict' for the reason spelled out at _dateGuard: this
                             // payload is sloppy, so a null/undefined receiver would be coerced
@@ -1079,7 +1086,24 @@
             // compared against the READ size, so getImageData(x,y,1,1) always came
             // back clean while a block read of the same pixel came back noised. The
             // threshold is taken from the canvas itself (cw/ch) at the call site.
-            function n(d, w, h, ox, oy) {
+            // [FIX noise-wrote-colours-a-canvas-cannot-return] The window's _snapUnpremul
+            // (mw-canvas-audio.js), byte for byte — see the note there and at
+            // add_canvas_noise in protect_c.source.
+            function su(v, a) {
+                var p = Math.floor((v * a * 2 + 255) / 510);
+                if (p > a) p = a;
+                var f = Math.fround, k = f(1 / 255);
+                var y = f(f(f(p * k) * f(1 / f(a * k))) * 255);
+                var fl = Math.floor(y), fr = y - fl;
+                var o = fr > 0.5 ? fl + 1 : (fr < 0.5 ? fl : ((fl & 1) ? fl + 1 : fl));
+                return o > 255 ? 255 : o;
+            }
+            // `um` — the pixels are a 2D canvas's getImageData (unpremultiplied): leave a
+            // transparent pixel alone and keep a partly transparent one on a value the
+            // canvas can return, exactly as the window does. The WebGL readback passes no
+            // `um`: readPixels hands over the raw drawing buffer, where any value is legal,
+            // and the window's _noiseReadback does not apply the rule either.
+            function n(d, w, h, ox, oy, um) {
                 ox = ox || 0; oy = oy || 0;
                 // Read once per call, not per pixel: the box can only change between
                 // reads, never inside one.
@@ -1087,10 +1111,14 @@
                 for (var ly = 0; ly < h; ly++) {
                     for (var lx = 0; lx < w; lx++) {
                         var i = (ly * w + lx) * 4;
+                        var a = d[i + 3];
+                        if (um && a === 0) continue;
                         var hh = hp(ox + lx, oy + ly, SEED);
-                        d[i]     = Math.max(0, Math.min(255, d[i]     + ((hh & 3) - 1)));
-                        d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + ((hh >>> 4 & 3) - 1)));
-                        d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + ((hh >>> 8 & 3) - 1)));
+                        var nr = Math.max(0, Math.min(255, d[i]     + ((hh & 3) - 1)));
+                        var ng = Math.max(0, Math.min(255, d[i + 1] + ((hh >>> 4 & 3) - 1)));
+                        var nb = Math.max(0, Math.min(255, d[i + 2] + ((hh >>> 8 & 3) - 1)));
+                        if (um && a < 255) { nr = su(nr, a); ng = su(ng, a); nb = su(nb, a); }
+                        d[i] = nr; d[i + 1] = ng; d[i + 2] = nb;
                     }
                 }
             }
@@ -1201,7 +1229,7 @@
                                 // Window↔Worker canvas split in exactly the conditions this
                                 // shim exists to keep aligned.
                                 var pre0 = { width: r.width, height: r.height, data: r.data.slice() };
-                                n(r.data, r.width, r.height, ox, oy);
+                                n(r.data, r.width, r.height, ox, oy, true);
                                 var exX = Math.max(0, ox - 1), exY = Math.max(0, oy - 1);
                                 var exX2 = Math.min(cw, ox + r.width + 1), exY2 = Math.min(chh, oy + r.height + 1);
                                 var ex = null;
@@ -1306,7 +1334,7 @@
                                     // neighbours: the read is full size, so it IS the
                                     // expanded region (exX=exY=0)
                                     var pre = { width: d.width, height: d.height, data: d.data.slice() };
-                                    n(d.data, d.width, d.height, 0, 0);
+                                    n(d.data, d.width, d.height, 0, 0, true);
                                     rfe(d, 0, 0, pre, 0, 0);
                                     cc.putImageData(d, 0, 0);
                                     target = copy;
@@ -1916,7 +1944,7 @@
         // falls back to the English literals that test asserts. In the worker the caller
         // passes the PROFILE's locale — never the ambient one, which in a worker with the
         // navigator flag off would be the host's.
-        function _tzShim(BASE, RULE, STD, DST, TZ, _M, LOC) {
+        function _tzShim(BASE, RULE, STD, DST, TZ, _M, LOC, _MC) {
             // [FIX worker-date-ctor-left-on-the-host-zone] Captured before anything below
             // replaces them. getTimezoneOffset in particular: _reinterpretLocal needs the
             // HOST's real answer to undo the engine's parse, and two lines later that
@@ -2405,38 +2433,15 @@
             _DateCtor.parse = _M(function parse(str) { return _parseLocalAware(str); });
 
             // Constructor masking. _M builds an apply-only mask and throws on construct,
-            // so it cannot wrap a constructor; this is the _mnCtor port _intlShim already
-            // carries, trimmed to what is needed here. Without it String(Date) hands back
-            // the source above — a failed-toString lie in every scanner that looks for one.
-            function _maskCtor(inner, nm, len, proto, keys) {
-                var ns = 'function ' + nm + '() { [native code] }';
-                var fts = _M(({ toString: function toString() { return ns; } }).toString);
-                var px = new Proxy(function () {}, {
-                    construct: function (_t, a, nt) { return Reflect.construct(inner, a, nt === px ? inner : nt); },
-                    apply: function (_t, th, a) { return Reflect.apply(inner, th, a); },
-                    get: function (_t, p) {
-                        if (p === 'toString') return fts;
-                        if (p === 'prototype') return proto;
-                        if (p === 'name') return nm;
-                        if (p === 'length') return len;
-                        return Reflect.get(inner, p, inner);
-                    },
-                    getOwnPropertyDescriptor: function (_t, p) {
-                        if (p === 'prototype') return { value: proto, writable: false, enumerable: false, configurable: false };
-                        if (p === 'name') return { value: nm, writable: false, enumerable: false, configurable: true };
-                        if (p === 'length') return { value: len, writable: false, enumerable: false, configurable: true };
-                        return Reflect.getOwnPropertyDescriptor(inner, p);
-                    },
-                    has: function (_t, p) { return Reflect.has(inner, p); },
-                    ownKeys: function () { return keys; },
-                    getPrototypeOf: function () { return Function.prototype; }
-                });
-                return px;
-            }
+            // so it cannot wrap a constructor. Without a mask String(Date) hands back the
+            // source above — a failed-toString lie in every scanner that looks for one.
+            // The mask is the shared one (_mcShim, passed in as _MC) — see the FIX there
+            // for what the copy that stood here got wrong. _MC is absent only when a test
+            // runs this shim on its own (test/node-all.mjs), and then the catch below
+            // installs the bare constructor, exactly as before.
 
             try {
-                var _px = _maskCtor(_DateCtor, 'Date', 7, _OrigProto,
-                    ['length', 'name', 'prototype', 'UTC', 'now', 'parse']);
+                var _px = _MC(_DateCtor, 'Date', 7, _OrigProto, _OrigDate);
                 // `Date.prototype.constructor === Date` is true in every real browser, and
                 // the window sets the same link — see the twin note in
                 // mw/mw-timezone-screen.js for why the two must not disagree.
@@ -2505,8 +2510,8 @@
                     };
                     _DTFCtor.prototype = _dtfProto;
                     if (_ODTF.supportedLocalesOf) _DTFCtor.supportedLocalesOf = _ODTF.supportedLocalesOf;
-                    Intl.DateTimeFormat = _maskCtor(_DTFCtor, 'DateTimeFormat', _ODTF.length, _dtfProto,
-                        ['length', 'name', 'prototype', 'supportedLocalesOf']);
+                    Intl.DateTimeFormat = (typeof _MC === 'function')
+                        ? _MC(_DTFCtor, 'DateTimeFormat', _ODTF.length, _dtfProto, _ODTF) : _DTFCtor;
                 }
             } catch (eDtf) {}
         }
@@ -2763,14 +2768,14 @@
                 // function in this file — see [REFACTOR worker-shim-as-real-code] and
                 // _intlShim above. `_M` below is not this file's variable: it is emitted
                 // verbatim and resolves inside the generated worker IIFE.
-                (_on('navigator')) ? ('(' + _intlShim.toString() + ')(' + intlLoc + ',_M);') : '',
+                (_on('navigator')) ? ('(' + _intlShim.toString() + ')(' + intlLoc + ',_M,_MC);') : '',
                 // [FIX worker-ua-ch-win11] UA-CH + Notification + connection aligned with main
                 // Body is a real function in this file — see _uachShim above.
                 (_on('navigator')) ? ('(' + _uachShim.toString() + ')(' + JSON.stringify(String(_chMajor)) + ',' +
                     _chPlat + ',' + _chPv + ',' + _chArch + ',' + _chBit + ',_M,' + (_hw ? 'true' : 'false') + ');') : '',
                 // Body is a real function in this file — see _tzShim above.
                 (_on('timezone')) ? ('(' + _tzShim.toString() + ')(' + zone[0] + ',' + zone[1] + ',' +
-                    JSON.stringify(zone[2]) + ',' + JSON.stringify(zone[3]) + ',' + tz + ',_M,' + lang + ');') : '',
+                    JSON.stringify(zone[2]) + ',' + JSON.stringify(zone[3]) + ',' + tz + ',_M,' + lang + ',_MC);') : '',
                 // [FIX permission-state-window-only] mw-misc.js подменяет геттер
                 // PermissionStatus.prototype.state, отдавая "granted" для geolocation —
                 // иначе состояние "prompt"/"denied" противоречило бы нашему же
@@ -2804,7 +2809,7 @@
                 // the window (mw-navigator, MEDIA CAPABILITIES) — emitted only for a
                 // claimed card without an AV1 decoder, so every other profile leaves the
                 // API native in both scopes.
-                (_on('webgl') && !_hw && _P().hwAv1Decode === false) ? ('(' + _mcShim.toString() + ')(_M);') : '',
+                (_on('webgl') && !_hw && _P().hwAv1Decode === false) ? ('(' + _mediaCapsShim.toString() + ')(_M);') : '',
                 // Not behind a feature flag: this does not fake anything, it restores the
                 // location the page's own script would have had if we had not re-wrapped it.
                 loc ? ('(' + _locShim.toString() + ')(' + loc + ',_M);') : '',
@@ -3736,30 +3741,70 @@
         // toString/name/length. Without it, String(Worker) inside a worker hands back our
         // source while the window's Worker is masked — dev-allfn.html compares exactly that
         // pair and would go red.
+        // [FIX worker-ctor-masks-broke-reflection] There were three copies of this mask
+        // (here, in _intlShim and in _tzShim) and all three got the native shape wrong:
+        //   • _tzShim reported `prototype` as read-only over a target whose prototype is
+        //     writable — a Proxy invariant — so Object.keys(Date), Object.keys(
+        //     Intl.DateTimeFormat), Object.getOwnPropertyDescriptors(Date) and
+        //     Object.getOwnPropertyDescriptor(Worker, 'prototype') THREW a TypeError in
+        //     every patched worker;
+        //   • statics were plain assignments: enumerable (Object.keys(Intl.NumberFormat)
+        //     → ["supportedLocalesOf"]), in our order (Date: UTC,now,parse), and could not
+        //     be deleted;
+        //   • _intlShim's prototype was writable and its `name` descriptor said "C";
+        //   • X.prototype.constructor still named the native, so
+        //     new Intl.NumberFormat().constructor !== Intl.NumberFormat;
+        //   • toString answered its own name for any receiver.
+        // Now one mask, the window's design (_mnCtor + _ctorShapeFrom in mw/mw-core.js):
+        // a private target given the native's own properties, in the native's order and
+        // with its attributes, where the inner function's value wins for a key it
+        // replaces (Date.parse). Every reflective trap is the engine's own, on that
+        // target, so the invariants hold by construction.
         function _mcShim(_M) {
-            return function _maskCtor(inner, nm, len, proto) {
+            var _hop = Object.prototype.hasOwnProperty;
+            return function _maskCtor(inner, nm, len, proto, orig) {
                 var ns = 'function ' + nm + '() { [native code] }';
-                var fts = _M(({ toString: function toString() { return ns; } }).toString);
-                var px = new Proxy(function () {}, {
+                var px;
+                // The toString of an _M mask, not a masked function: it answers from _M's
+                // name map for every masked receiver (px is registered below) and from the
+                // engine otherwise, and its own toString is itself — so
+                // Date.toString.toString === Date.toString, as natively.
+                var fts = _M(function toString() {}).toString;
+                var src = (typeof orig === 'function') ? orig : null;
+                var don = function () {};
+                try { Object.defineProperty(don, 'length', { value: len, writable: false, enumerable: false, configurable: true }); } catch (e) {}
+                try { Object.defineProperty(don, 'name', { value: nm, writable: false, enumerable: false, configurable: true }); } catch (e) {}
+                var ks = [];
+                try { ks = Reflect.ownKeys(src || inner); } catch (e) {}
+                for (var i = 0; i < ks.length; i++) {
+                    var k = ks[i];
+                    if (k === 'length' || k === 'name' || k === 'prototype' || k === 'arguments' || k === 'caller') continue;
+                    try {
+                        var d = Reflect.getOwnPropertyDescriptor(src || inner, k);
+                        if (!d) continue;
+                        if (src && ('value' in d) && _hop.call(inner, k)) d.value = inner[k];
+                        Object.defineProperty(don, k, d);
+                    } catch (e) {}
+                }
+                var pd = null;
+                try { pd = src ? Reflect.getOwnPropertyDescriptor(src, 'prototype') : null; } catch (e) {}
+                try { Object.defineProperty(don, 'prototype', { value: proto, writable: pd ? !!pd.writable : false }); } catch (e) {}
+                px = new Proxy(don, {
                     construct: function (_t, a, nt) { return Reflect.construct(inner, a, nt === px ? inner : nt); },
                     apply: function (_t, th, a) { return Reflect.apply(inner, th, a); },
-                    get: function (_t, p) {
-                        if (p === 'toString') return fts;
-                        if (p === 'prototype') return proto;
-                        if (p === 'name') return nm;
-                        if (p === 'length') return len;
-                        return Reflect.get(inner, p, inner);
-                    },
-                    getOwnPropertyDescriptor: function (_t, p) {
-                        if (p === 'prototype') return { value: proto, writable: false, enumerable: false, configurable: false };
-                        if (p === 'name') return { value: nm, writable: false, enumerable: false, configurable: true };
-                        if (p === 'length') return { value: len, writable: false, enumerable: false, configurable: true };
-                        return Reflect.getOwnPropertyDescriptor(inner, p);
-                    },
-                    has: function (_t, p) { return Reflect.has(inner, p); },
-                    ownKeys: function () { return ['length', 'name', 'prototype']; },
-                    getPrototypeOf: function () { return Function.prototype; }
+                    get: function (t, p, rc) {
+                        if (p === 'toString' && !_hop.call(t, 'toString')) return fts;
+                        return Reflect.get(t, p, rc);
+                    }
                 });
+                try {
+                    var cd = proto ? Object.getOwnPropertyDescriptor(proto, 'constructor') : null;
+                    if (cd && ('value' in cd) && cd.configurable && (cd.value === src || cd.value === inner)) {
+                        cd.value = px;
+                        Object.defineProperty(proto, 'constructor', cd);
+                    }
+                } catch (e) {}
+                if (_M.reg) _M.reg(px, ns);
                 return px;
             };
         }
@@ -3800,16 +3845,25 @@
                 function wrapCtor(Ctor, nm) {
                     if (typeof Ctor !== 'function') return;
                     var inner = function (url, opts) {
+                        // [FIX nested-worker-ctor-ignored-new-and-argc] Called without
+                        // `new` this built a worker (natively: "Please use the 'new'
+                        // operator"); with no argument it built one for the URL
+                        // "undefined"; a subclass got a plain Worker. All three now go to
+                        // the engine as the page wrote them.
+                        if (!new.target) return Ctor.apply(this, arguments);
+                        var _nt = (new.target === inner) ? Ctor : new.target;
+                        var _av = arguments;
+                        if (_av.length < 1) return Reflect.construct(Ctor, _av, _nt);
                         var patch = null;
                         try { var _b = _wbag(); patch = (_b && _b.u) || null; } catch (e0) {}
-                        if (!patch || !url) return Reflect.construct(Ctor, [url, opts], Ctor);
+                        if (!patch || !url) return Reflect.construct(Ctor, _av, _nt);
                         var bu = null;
                         try {
                             var href = (url && url.href) ? String(url.href) : String(url);
                             var abs = new URL(href, self.location.href).href;
                             // Same policy as the page-side wrapper: leave cross-origin alone.
                             if (href.indexOf('blob:') !== 0 && new URL(abs).origin !== self.location.origin) {
-                                return Reflect.construct(Ctor, [url, opts], Ctor);
+                                return Reflect.construct(Ctor, _av, _nt);
                             }
                             var src = null;
                             try {
@@ -3818,7 +3872,7 @@
                                 x.send();
                                 if (x.status === 0 || (x.status >= 200 && x.status < 300)) src = x.responseText;
                             } catch (e1) {}
-                            if (src && src.indexOf(MARK) !== -1) return Reflect.construct(Ctor, [url, opts], Ctor);
+                            if (src && src.indexOf(MARK) !== -1) return Reflect.construct(Ctor, _av, _nt);
                             var head = '(function(){var _v=' + ('{u:' + JSON.stringify(patch) + ',l:' + JSON.stringify(abs) + '}') + ';try{self.addEventListener("js.runtime.bridge.v2.w",function(e){try{if(e&&e.detail&&!e.detail.v)e.detail.v=_v;}catch(_a){}},true);}catch(_b){}})();';
                             var body;
                             if (opts && opts.type === 'module') {
@@ -3876,16 +3930,16 @@
                                     _bu = (_t && typeof _t !== 'string') ? _t : bu;
                                 }
                             } catch (eTt) { _bu = bu; }
-                            var w = Reflect.construct(Ctor, [_bu, opts], Ctor);
+                            var w = Reflect.construct(Ctor, [_bu, opts], _nt);
                             setTimeout(function () { try { URL.revokeObjectURL(bu); } catch (e2) {} }, 8000);
                             return w;
                         } catch (e) {
                             try { if (bu) URL.revokeObjectURL(bu); } catch (e3) {}
-                            return Reflect.construct(Ctor, [url, opts], Ctor);
+                            return Reflect.construct(Ctor, _av, _nt);
                         }
                     };
                     inner.prototype = Ctor.prototype;
-                    try { self[nm] = _MC(inner, nm, Ctor.length, Ctor.prototype); }
+                    try { self[nm] = _MC(inner, nm, Ctor.length, Ctor.prototype, Ctor); }
                     catch (e4) { try { self[nm] = inner; } catch (e5) {} }
                 }
                 wrapCtor(self.Worker, 'Worker');
@@ -4099,6 +4153,17 @@
             Object.defineProperty(_swProto, 'register', {
               writable: true, configurable: true, enumerable: true,
               value: _mnRef(function register(scriptURL, options = undefined) {
+                // [FIX sw-register-answered-any-receiver] Anything that is not a plain call on
+                // this document's container goes to the native as it came. Measured against
+                // clean Chromium 151:
+                //   ServiceWorkerContainer.prototype.register.call({})
+                //     clean  rejects: TypeError "…'register' on 'ServiceWorkerContainer':
+                //            Illegal invocation"
+                //     ours   REGISTERED http://<origin>/undefined on the real container
+                // — String(undefined) became the script URL and a fetch went out. A missing
+                // argument was the same path (clean: "1 argument required"). Both refusals
+                // are the native's own now, with no request made.
+                if (this !== _swSelf || arguments.length < 1) return _swReg.apply(this, arguments);
                 try {
                     if (options && options.type === 'module') return _origReg(scriptURL, options);
                     if (_ttSkipBlobWrap || _isBlobBlocked()) return _origReg(scriptURL, options);

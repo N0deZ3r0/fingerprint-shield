@@ -382,6 +382,26 @@
         // coordinates and serves as the fallback when WASM is unavailable or failed to
         // load. The WASM path itself (add_canvas_noise) is offset-aware too — see
         // [FIX wasm-rebuilt-position-aware] below, where it is called.
+        // [FIX noise-wrote-colours-a-canvas-cannot-return] getImageData returns the
+        // UNPREMULTIPLIED value of premultiplied storage, so a transparent pixel is always
+        // 0,0,0 and a partly transparent one can only take the values Chrome's round trip
+        // produces. The noise ignored both — measured on Chromium 151, one 240x100 scene:
+        // ~400 transparent pixels with a colour (clean: 0) and ~4,800 channel values no
+        // canvas can return (clean: 6). The full note is at add_canvas_noise in
+        // protect_c.source; this is the same arithmetic step for step, so the wasm, this
+        // fallback and the worker's port (mw-workers.js _pixShim) stay byte-identical.
+        // Premultiply as Chrome stores (round(v*a/255)), unpremultiply as Skia reads back:
+        // float32, 1/a, round half to even — fitted against Chrome for every v and every
+        // alpha 1..254 with zero mismatches.
+        function _snapUnpremul(v, a) {
+            var p = Math.floor((v * a * 2 + 255) / 510);
+            if (p > a) p = a;
+            var f = Math.fround, k = f(1 / 255);
+            var y = f(f(f(p * k) * f(1 / f(a * k))) * 255);
+            var fl = Math.floor(y), fr = y - fl;
+            var o = fr > 0.5 ? fl + 1 : (fr < 0.5 ? fl : ((fl & 1) ? fl + 1 : fl));
+            return o > 255 ? 255 : o;
+        }
         function _hashPixelPosition(absX, absY, seed) {
             var h = (seed ^ ((absX + 1) * 0x27D4EB2F) ^ ((absY + 1) * 0x85EBCA6B)) >>> 0;
             h = Math.imul(h ^ (h >>> 15), 0x2545F491) >>> 0;
@@ -448,10 +468,14 @@
                 for (var lx = 0; lx < w; lx++) {
                     var absX = offsetX + lx, absY = offsetY + ly;
                     var i = (ly * w + lx) * 4;
+                    var a = d.data[i+3];
+                    if (a === 0) continue;   // transparent: always 0,0,0 — see _snapUnpremul
                     var hh = _hashPixelPosition(absX, absY, seed);
-                    d.data[i]   = Math.max(0, Math.min(255, d.data[i]   + ((hh & 3) - 1)));
-                    d.data[i+1] = Math.max(0, Math.min(255, d.data[i+1] + ((hh >>> 4 & 3) - 1)));
-                    d.data[i+2] = Math.max(0, Math.min(255, d.data[i+2] + ((hh >>> 8 & 3) - 1)));
+                    var nr = Math.max(0, Math.min(255, d.data[i]   + ((hh & 3) - 1)));
+                    var ng = Math.max(0, Math.min(255, d.data[i+1] + ((hh >>> 4 & 3) - 1)));
+                    var nb = Math.max(0, Math.min(255, d.data[i+2] + ((hh >>> 8 & 3) - 1)));
+                    if (a < 255) { nr = _snapUnpremul(nr, a); ng = _snapUnpremul(ng, a); nb = _snapUnpremul(nb, a); }
+                    d.data[i] = nr; d.data[i+1] = ng; d.data[i+2] = nb;
                 }
             }
         }
@@ -1808,9 +1832,6 @@ if (!_STEALTH)     (function() {
     (function() {
         try {
             if (!window.speechSynthesis) return;
-            var ss = window.speechSynthesis;
-            var ssProto = Object.getPrototypeOf(ss);
-            var _voiceProto = (window.SpeechSynthesisVoice && window.SpeechSynthesisVoice.prototype) || null;
             function _voiceDefs() {
                 var fromProfile = null;
                 try {
@@ -1833,28 +1854,116 @@ if (!_STEALTH)     (function() {
                     { name: 'Microsoft Zira - English (United States)',  lang: 'en-US', local: true,  def: true  }
                 ];
             }
-            function _buildVoices() {
-                return _voiceDefs().map(function(v) {
-                    var obj = _voiceProto ? Object.create(_voiceProto) : {};
-                    // [FIX anon-getter-name] The name/lang/voiceURI/default getters were
-                    // anonymous → fn.name '' → _mn returned 'function () { [native code] }'
-                    // when the descriptor's .get.toString() was read. The name is set via a
-                    // computed object key — for 'default' that is also the only way:
-                    // `function default(){}` is invalid syntax (reserved word).
-                    ['name','lang','voiceURI'].forEach(function(p) {
-                        var g = ({ [p]: function() { return v[p === 'voiceURI' ? 'name' : p]; } })[p];
-                        Object.defineProperty(obj, p, {
-                            get: _mn(g, true),
-                            enumerable: true, configurable: true
+            // [FIX fake-voices-broke-speech] The voices used to be Object.create(prototype) with
+            // five OWN accessors each, and an object like that is not a voice to the browser.
+            // Measured against clean Chromium 151 (the host's voices standing in for clean,
+            // since a headless clean browser reports none):
+            //
+            //   var u = new SpeechSynthesisUtterance('x'); u.voice = speechSynthesis.getVoices()[0]
+            //     clean  accepted          ours  TypeError: Failed to set the 'voice' property
+            //                                    on 'SpeechSynthesisUtterance': Failed to convert
+            //                                    value to 'SpeechSynthesisVoice'.
+            //   Object.getOwnPropertyNames(voice)         clean []    ours name,lang,voiceURI,
+            //                                                               localService,default
+            //   SpeechSynthesisVoice.prototype name getter, .call(voice)
+            //                                             clean name  ours Illegal invocation
+            //   getVoices()[0] === getVoices()[0]         clean true  ours false
+            //
+            // The first row is not a tell, it is a broken page: every site that picks a voice
+            // before speaking — `u.voice = voices.find(…)` — threw there and said nothing.
+            //
+            // So the voices carry no own properties now and the PROTOTYPE answers for them,
+            // from a WeakMap, while a real voice still reaches the native getter. The
+            // utterance's `voice` accessor takes one of ours and hands the engine the closest
+            // REAL voice (same name, else same language, else same base language, else the
+            // default), and reads ours back, so speak() works and the page sees what it set.
+            // Voice objects are cached per definition, as the browser keeps one object per
+            // voice. The map is shared by every realm this installs into, so a voice read in
+            // one frame is still a voice to another frame's utterance.
+            //
+            // It installs per window because mw-navigator patches same-origin frames from
+            // the parent before their own content script runs; that block calls this through
+            // MW.installVoices instead of building plain objects of its own.
+            var _voiceData = new WeakMap();
+            var _VKEY = { name: 'name', lang: 'lang', voiceURI: 'name', localService: 'local', 'default': 'def' };
+            function _installVoices(win) {
+                var wss = win.speechSynthesis;
+                var SSV = win.SpeechSynthesisVoice, SSU = win.SpeechSynthesisUtterance;
+                if (!wss || !SSV || !SSV.prototype) return false;
+                var ssProto = Object.getPrototypeOf(wss);
+                var vProto = SSV.prototype;
+                var natGV = ssProto.getVoices;
+                Object.keys(_VKEY).forEach(function (k) {
+                    try {
+                        var d = Object.getOwnPropertyDescriptor(vProto, k);
+                        if (!d || typeof d.get !== 'function') return;
+                        var nat = d.get;
+                        Object.defineProperty(vProto, k, {
+                            get: _mn(({ [k]: function () {
+                                var v = _voiceData.get(this);
+                                if (v) return v[_VKEY[k]];
+                                return nat.call(this);
+                            } })[k], true),
+                            set: d.set, enumerable: d.enumerable, configurable: d.configurable
                         });
-                    });
-                    Object.defineProperty(obj, 'localService', { get: _mn(function localService() { return v.local; }, true), enumerable: true, configurable: true });
-                    Object.defineProperty(obj, 'default',      { get: _mn(({ 'default': function() { return v.def; } })['default'], true), enumerable: true, configurable: true });
-                    return obj;
+                    } catch (eK) {}
                 });
+                function realFor(def) {
+                    var real = [];
+                    try { real = natGV.call(wss) || []; } catch (eR) {}
+                    var i, lang = String(def.lang || '').toLowerCase(), base = lang.split('-')[0];
+                    for (i = 0; i < real.length; i++) if (real[i].name === def.name) return real[i];
+                    for (i = 0; i < real.length; i++) if (String(real[i].lang).toLowerCase() === lang) return real[i];
+                    for (i = 0; i < real.length; i++) if (String(real[i].lang).toLowerCase().split('-')[0] === base) return real[i];
+                    return null;
+                }
+                try {
+                    var ud = SSU && SSU.prototype && Object.getOwnPropertyDescriptor(SSU.prototype, 'voice');
+                    if (ud && typeof ud.get === 'function' && typeof ud.set === 'function') {
+                        var natUGet = ud.get, natUSet = ud.set, chosen = new WeakMap();
+                        Object.defineProperty(SSU.prototype, 'voice', {
+                            get: _mn(function voice() {
+                                var cur = natUGet.call(this);
+                                var c = chosen.get(this);
+                                return (c && c.real === cur) ? c.fake : cur;
+                            }, true),
+                            set: _mn(({ 'set voice': function (v) {
+                                var def = (v !== null && typeof v === 'object') ? _voiceData.get(v) : undefined;
+                                if (!def) {
+                                    // Not one of ours: the native converts and refuses as it
+                                    // always did, and a real voice replaces any of ours.
+                                    natUSet.call(this, v);
+                                    chosen.delete(this);
+                                    return;
+                                }
+                                var real = realFor(def);
+                                natUSet.call(this, real);
+                                chosen.set(this, { fake: v, real: real });
+                            } })['set voice']),
+                            enumerable: ud.enumerable, configurable: ud.configurable
+                        });
+                    }
+                } catch (eU) {}
+                var cache = {};
+                var fakeGV = _mn(function getVoices() {
+                    // [FIX getvoices-answered-any-receiver] The native first, for its brand
+                    // check — SpeechSynthesis.prototype.getVoices.call({}) throws "Illegal
+                    // invocation" in a clean browser and returned our list here. It also
+                    // starts the voice load a clean page's call starts, so the browser's own
+                    // `voiceschanged` fires when it would without us.
+                    if (typeof natGV === 'function') natGV.call(this);
+                    return _voiceDefs().map(function (v) {
+                        var key = v.name + '\u0000' + v.lang + '\u0000' + v.local + '\u0000' + v.def;
+                        var o = cache[key];
+                        if (!o) { o = cache[key] = Object.create(vProto); _voiceData.set(o, v); }
+                        return o;
+                    });
+                });
+                try { Object.defineProperty(ssProto, 'getVoices', { value: fakeGV, writable: true, configurable: true }); } catch(e) {}
+                return true;
             }
-            var _fakeGV = _mn(function getVoices() { return _buildVoices(); });
-            try { Object.defineProperty(ssProto, 'getVoices', { value: _fakeGV, writable: true, configurable: true }); } catch(e) {}
+            _installVoices(window);
+            try { if (MW) MW.installVoices = _installVoices; } catch (eX) {}
             // [FIX speechsynthesis-getvoices-was-an-own-property] The instance was patched
             // here too, right after the prototype. It bought nothing — the prototype patch
             // already answers every call on the only instance there is — and it cost the
@@ -1869,9 +1978,11 @@ if (!_STEALTH)     (function() {
             // which is why test/ownprops.mjs now compares every one of these objects against
             // a second BROWSER rather than against an iframe that shares our content scripts.
             // [ANTI-CREEP] speaking/pending/paused are deliberately NOT patched.
-            [0, 50, 100, 200, 500].forEach(function(d) {
-                setTimeout(function() { try { ss.dispatchEvent(new Event('voiceschanged')); } catch(e) {} }, d);
-            });
+            // [FIX synthetic-voiceschanged] Five `voiceschanged` events used to be dispatched
+            // here, at 0/50/100/200/500 ms. Each was a script-made Event — isTrusted false,
+            // where the browser's own is true — and a clean browser fires the event when its
+            // voice list loads, not five times on a timer. getVoices() above calls the native
+            // now, which starts that load, so the browser's own event arrives as it would.
         } catch(_) {}
     })();
 

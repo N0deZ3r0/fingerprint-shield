@@ -393,8 +393,16 @@ const GPU_DATA = {
     'intel_iris': {
         unmaskedVendor: 'Google Inc. (Intel)',
         unmaskedRenderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)',
-        // Clean Chrome on Iris Xe reports "xe-lpg", not bare "xe"
-        webgpu: { vendor: 'intel', architecture: 'xe-lpg', device: '', description: '' },
+        // [FIX iris-xe-claimed-meteor-lake] Chrome takes adapter.info.architecture from
+        // Dawn's src/dawn/gpu_info.json, keyed on (PCI device id & 0xFF00): 0x9A49 -> 0x9A00,
+        // which is in "Gen 12 LP" together with every other Iris Xe (TGL 0x9A, ADL 0x46/0x49,
+        // RPL 0xA7). The name is lowercased and hyphenated except after a digit, so the string
+        // is "gen-12lp" — present verbatim in Chromium 151's chrome.dll. "xe-lpg" is a
+        // DIFFERENT family (0x7D00/0xB600 — Meteor/Arrow Lake "Intel(R) Graphics"), so the
+        // renderer string named a Tiger Lake card while WebGPU named a Meteor Lake one: a
+        // contradiction a page reads in two calls. (Dawn commit 9185a4f, Jan 2025, moved
+        // Meteor Lake out of Gen 12 LP; Iris Xe stayed.)
+        webgpu: { vendor: 'intel', architecture: 'gen-12lp', device: '', description: '' },
         webglParams: ANGLE_D3D11_PARAMS,
         hwDecode: { av1: true }
     },
@@ -784,7 +792,42 @@ function afpSpeechVoices(locale) {
             ];
             var loc = locale || 'en-US';
             var base = String(loc).split('-')[0].toLowerCase();
-            if (base && base !== 'en') {
+            // [FIX voice-lang-contradicted-its-own-name] The voice below used to be pushed
+            // with `lang: loc` — the PROFILE's tag — while its name kept the base language's
+            // region, so de-AT read
+            //     { name: 'Microsoft Hedda - German (Germany)', lang: 'de-AT' }
+            // and pt-PT, es-MX, zh-TW, fr-LU, nl-BE … the same way. Windows does not do that:
+            // a voice's lang is the voice's own language, whatever the system region is, and
+            // a name that says Germany beside a tag that says Austria is checkable by anyone.
+            // Now a region with a Windows voice of its own gets THAT voice (REGIONAL), and
+            // every other region gets the base voice with the base voice's own tag.
+            //
+            // REGIONAL lists only voices whose exact name two independent sources agree on:
+            // the region rule this function already uses (Intl.DisplayNames 'standard', see
+            // below) and the Readium Speech voice database (github.com/readium/speech,
+            // json/<lang>.json, "os": ["Windows"]); the speaker names are the ones Microsoft
+            // documents for Narrator ("Appendix A: Supported languages and voices"). en-GB is
+            // the one place the rule and the data disagree — CLDR says "United Kingdom",
+            // Windows says "Great Britain" (Readium, and a captured Chrome getVoices() list
+            // with "Microsoft Hazel Desktop - English (Great Britain)") — and the measured
+            // spelling wins, as it did for Irina.
+            var REGIONAL = {
+                'de-at': { name: 'Microsoft Michael - German (Austria)', lang: 'de-AT' },
+                'de-ch': { name: 'Microsoft Karsten - German (Switzerland)', lang: 'de-CH' },
+                'es-mx': { name: 'Microsoft Sabina - Spanish (Mexico)', lang: 'es-MX' },
+                'pt-pt': { name: 'Microsoft Helia - Portuguese (Portugal)', lang: 'pt-PT' },
+                'fr-ca': { name: 'Microsoft Caroline - French (Canada)', lang: 'fr-CA' },
+                'en-gb': { name: 'Microsoft Hazel - English (Great Britain)', lang: 'en-GB' },
+                'en-ie': { name: 'Microsoft Sean - English (Ireland)', lang: 'en-IE' },
+                'en-ca': { name: 'Microsoft Linda - English (Canada)', lang: 'en-CA' },
+                'en-in': { name: 'Microsoft Heera - English (India)', lang: 'en-IN' },
+                'en-au': { name: 'Microsoft Catherine - English (Australia)', lang: 'en-AU' }
+            };
+            var R = REGIONAL[String(loc).toLowerCase()];
+            if (R) {
+                voices[2].default = false;
+                voices.push({ name: R.name, lang: R.lang, localService: true, default: true });
+            } else if (base && base !== 'en') {
                 // [FIX voice-names-dropped-the-region-the-three-english-ones-carry]
                 //
                 // Every entry below used to read "Microsoft <Name> - <Language>" while the
@@ -835,8 +878,12 @@ function afpSpeechVoices(locale) {
                     sv: { name: 'Microsoft Bengt - Swedish (Sweden)', lang: 'sv-SE' },
                     da: { name: 'Microsoft Helle - Danish (Denmark)', lang: 'da-DK' },
                     fi: { name: 'Microsoft Heidi - Finnish (Finland)', lang: 'fi-FI' },
-                    nb: { name: 'Microsoft Hulda - Norwegian Bokmål (Norway)', lang: 'nb-NO' },
-                    no: { name: 'Microsoft Hulda - Norwegian Bokmål (Norway)', lang: 'nb-NO' },
+                    // [FIX voices-windows-does-not-have] Hulda, Filomena and Matea are not
+                    // Windows voices (Hulda is an Azure cloud name); the Windows voice for
+                    // Norwegian is Jon, for Slovak Filip, for Croatian Matej — Microsoft's
+                    // Narrator list and the Readium data agree on all three.
+                    nb: { name: 'Microsoft Jon - Norwegian Bokmål (Norway)', lang: 'nb-NO' },
+                    no: { name: 'Microsoft Jon - Norwegian Bokmål (Norway)', lang: 'nb-NO' },
                     cs: { name: 'Microsoft Jakub - Czech (Czechia)', lang: 'cs-CZ' },
                     hu: { name: 'Microsoft Szabolcs - Hungarian (Hungary)', lang: 'hu-HU' },
                     ro: { name: 'Microsoft Andrei - Romanian (Romania)', lang: 'ro-RO' },
@@ -849,9 +896,9 @@ function afpSpeechVoices(locale) {
                     et: { name: 'Microsoft Kaia - Estonian (Estonia)', lang: 'et-EE' },
                     lv: { name: 'Microsoft Everita - Latvian (Latvia)', lang: 'lv-LV' },
                     lt: { name: 'Microsoft Leonas - Lithuanian (Lithuania)', lang: 'lt-LT' },
-                    sk: { name: 'Microsoft Filomena - Slovak (Slovakia)', lang: 'sk-SK' },
+                    sk: { name: 'Microsoft Filip - Slovak (Slovakia)', lang: 'sk-SK' },
                     sl: { name: 'Microsoft Lado - Slovenian (Slovenia)', lang: 'sl-SI' },
-                    hr: { name: 'Microsoft Matea - Croatian (Croatia)', lang: 'hr-HR' },
+                    hr: { name: 'Microsoft Matej - Croatian (Croatia)', lang: 'hr-HR' },
                     bg: { name: 'Microsoft Ivan - Bulgarian (Bulgaria)', lang: 'bg-BG' },
                     uk: { name: 'Microsoft Ostap - Ukrainian (Ukraine)', lang: 'uk-UA' }
                 };
@@ -860,7 +907,7 @@ function afpSpeechVoices(locale) {
                     voices[2].default = false;
                     voices.push({
                         name: L.name,
-                        lang: loc.indexOf('-') > 0 ? loc : L.lang,
+                        lang: L.lang,          // the voice's own language, never the profile's
                         localService: true,
                         default: true
                     });
@@ -2255,7 +2302,16 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     }
     // Смена машины/страны/режима меняет НАБОР файлов, из которых собран холодный старт.
     // Без этого новая вкладка продолжала бы грузить предыдущий выбор до перезапуска.
-    if (changes[PROFILE_KEY] || changes[STORAGE_KEY] || changes['afp_mode'] || changes[HOST_LANG_KEY]) {
+    // [FIX boot-files-kept-the-previous-seed] The seed is part of that set too —
+    // applyBootScript turns it into the dyn/ns/* files — but a change to it alone did not
+    // re-register: the profile-change reseed just below writes it in a SEPARATE set, and so
+    // does afpEnsureNoiseSeed. Whether the boot script picked the new value up depended on
+    // whether some other trigger happened to read storage after that write. When none did,
+    // document_start kept handing pages the previous seed while storage-bridge published the
+    // new one a moment later, and a page that read canvas before ui:ready locked the stale
+    // one. Re-registering is chained and idempotent, so the extra call costs nothing.
+    if (changes[PROFILE_KEY] || changes[STORAGE_KEY] || changes['afp_mode'] || changes[HOST_LANG_KEY] ||
+        changes[NOISE_SEED_KEY]) {
         registerBootScript();
     }
     // The resolved graphics fields follow the record they describe.
@@ -2350,7 +2406,29 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     }
 });
 
+// [FIX privileged-messages-took-any-sender] Every handler below trusted whoever sent the
+// message. 21 of the 23 types are sent only by this extension's own pages — popup.html,
+// options.html, audit.html, whoami.html — and several of them CHANGE state: setFeatures
+// can switch every protection off, clear* wipes the learned CSP / SW / WebRTC lists, the
+// toggle*ForCurrentTab ones flip a site's exemptions. A content script runs in a renderer
+// that also runs the page, so a message from one is only as trustworthy as that renderer
+// (Chrome's own guidance: treat content-script messages as possibly attacker-controlled).
+// Only the two that storage-bridge.js really sends are accepted from a tab's document; the
+// rest must come from a page of this extension, which is what sender.url says and a
+// content script cannot forge. There is no externally_connectable, so nothing outside
+// the extension reaches this listener at all.
+const AFP_CONTENT_SCRIPT_MESSAGES = { afpCspVerdict: true, afpMetaCsp: true };
+function afpFromExtensionPage(sender) {
+    try {
+        if (!sender || sender.id !== chrome.runtime.id) return false;
+        const own = chrome.runtime.getURL('');
+        return typeof sender.url === 'string' && sender.url.slice(0, own.length) === own;
+    } catch (e) { return false; }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!message || typeof message.type !== 'string') return false;
+    if (!AFP_CONTENT_SCRIPT_MESSAGES[message.type] && !afpFromExtensionPage(sender)) return false;
     // [FIX a-refusal-we-passed-through-was-charged-to-us] storage-bridge.js, at
     // document_start: "did the headers of the document I run in enforce Trusted Types?"
     if (message.type === 'afpCspVerdict') {
@@ -2756,7 +2834,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 function afpDynamicRuleIds() {
     // 1001/1002 are the stand-down allow rules, 1003 the client-hint strip; 1200.. the
     // per-site CSP rewrites. One writer per id — see AFP_HINT_STRIP_RULE_ID.
-    return [1000, 1001, 1002, AFP_HINT_STRIP_RULE_ID].concat(AFP_HINT_RULE_IDS).concat(afpCspRuleIds());
+    // [FIX pruner-deleted-the-route-rules] 5000.. are the per-route stand-down allows
+    // (afpApplySdRouteRules), dynamic rules like the rest but missing from this list, so
+    // every worker start — which in MV3 is every wake-up, not every browser start —
+    // logged them as "stale rules from an older build" and deleted them. They came back
+    // only when the language rule was rebuilt afterwards, and onStartup/onInstalled run
+    // that rebuild concurrently with the pruner, so a removal landing after their re-add
+    // left the routes without their allow rule until something else synced it.
+    return [1000, 1001, 1002, AFP_HINT_STRIP_RULE_ID].concat(AFP_HINT_RULE_IDS).concat(afpCspRuleIds())
+        .concat(afpSdRouteRuleIds());
 }
 async function pruneStaleDynamicRules() {
     try {
@@ -3317,11 +3403,20 @@ function afpCspBlocksBlobWorkers(value) {
  *                                                                       directive, not any of them
  */
 function afpPolicyBlocksBlobWorkers(policy) {
+    // [FIX csp-duplicate-directive-last-won] A directive repeated inside one policy is
+    // IGNORED after its first occurrence (CSP3 §2.2.1 "parse a serialized CSP": "If
+    // policy's directive set contains a directive whose name is directive name, … continue";
+    // Chrome logs "Ignoring duplicate Content-Security-Policy directive"). These parsers
+    // assigned every occurrence, so the LAST one won — `script-src 'self'; script-src blob:`
+    // read as allowing blob: workers while the browser refused them. Same in the two
+    // parsers below; afpRewriteCsp's find() already took the first.
     const directives = {};
     String(policy || '').split(';').forEach(function (part) {
         const t = part.trim().split(/\s+/).filter(Boolean);
         if (!t.length) return;
-        directives[t[0].toLowerCase()] = t.slice(1).map(function (s) { return s.toLowerCase(); });
+        const n = t[0].toLowerCase();
+        if (Object.prototype.hasOwnProperty.call(directives, n)) return;
+        directives[n] = t.slice(1).map(function (s) { return s.toLowerCase(); });
     });
     const list = directives['worker-src'] || directives['child-src'] ||
                  directives['script-src'] || directives['default-src'];
@@ -3428,7 +3523,9 @@ function afpCspBlocksBlobConnect(value) {
         String(policy || '').split(';').forEach(function (part) {
             const t = part.trim().split(/\s+/).filter(Boolean);
             if (!t.length) return;
-            directives[t[0].toLowerCase()] = t.slice(1).map(function (x) { return x.toLowerCase(); });
+            const n = t[0].toLowerCase();
+            if (Object.prototype.hasOwnProperty.call(directives, n)) return;   // first one wins
+            directives[n] = t.slice(1).map(function (x) { return x.toLowerCase(); });
         });
         const list = directives['connect-src'] || directives['default-src'];
         if (!list) return false;                        // unconstrained
@@ -3457,7 +3554,9 @@ function afpCspBlocksBlobScript(value) {
         String(policy || '').split(';').forEach(function (part) {
             const t = part.trim().split(/\s+/).filter(Boolean);
             if (!t.length) return;
-            directives[t[0].toLowerCase()] = t.slice(1).map(function (x) { return x.toLowerCase(); });
+            const n = t[0].toLowerCase();
+            if (Object.prototype.hasOwnProperty.call(directives, n)) return;   // first one wins
+            directives[n] = t.slice(1).map(function (x) { return x.toLowerCase(); });
         });
         const list = directives['script-src-elem'] || directives['script-src'] || directives['default-src'];
         if (!list) return false;                            // unconstrained
@@ -4019,6 +4118,18 @@ async function afpCspRewriteFetch(url) {
 }
 
 function afpCspRuleId(i) { return AFP_CSP_RULE_BASE + i; }
+// [FIX csp-rewrite-reached-every-subdomain] `requestDomains: [host]` matches the host AND
+// every subdomain of it — that is how DNR defines a domain match. The value being SET is
+// one host's own header, rewritten, and everything else here keys it by the exact host
+// (the map, the toggle, afpJudgeCsp). So turning the rewrite on for example.com replaced
+// the CSP of accounts.example.com, app.example.com and the rest with example.com's —
+// weakening theirs, or imposing one on a subdomain that sent none. The regex narrows the
+// rule to the exact host; requestDomains stays, since conditions are ANDed and it keeps
+// the rule cheap to index.
+function afpCspHostRegex(host) {
+    const esc = function (s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); };
+    return '^https?://' + esc(host) + '(?::[0-9]+)?/';
+}
 function afpCspRuleIds() {
     const ids = [];
     for (let i = 0; i < AFP_CSP_RULE_MAX; i++) ids.push(afpCspRuleId(i));
@@ -4039,7 +4150,7 @@ async function applyCspRewriteRules() {
                     type: 'modifyHeaders',
                     responseHeaders: [{ header: 'content-security-policy', operation: 'set', value: map[host] }]
                 },
-                condition: { requestDomains: [host], resourceTypes: ['main_frame', 'sub_frame'] }
+                condition: { requestDomains: [host], regexFilter: afpCspHostRegex(host), resourceTypes: ['main_frame', 'sub_frame'] }
             };
         });
         await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: afpCspRuleIds(), addRules: addRules });

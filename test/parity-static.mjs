@@ -365,8 +365,8 @@ assert(/var _PATCH_MARK = '([^']+)'/.test(workers), 'worker patch marker is a na
 
   // The two derivations must land on the same family for the same profile — that agreement
   // IS the feature, so the fallback defaults cannot drift apart.
-  const winDerive = /nvidia'; a = a \|\| 'ampere'/.test(nav) && /intel'; a = a \|\| 'xe-lpg'/.test(nav);
-  const wrkDerive = /nvidia'; a = a \|\| 'ampere'/.test(workers) && /intel'; a = a \|\| 'xe-lpg'/.test(workers);
+  const winDerive = /nvidia'; a = a \|\| 'ampere'/.test(nav) && /intel'; a = a \|\| 'gen-12lp'/.test(nav);
+  const wrkDerive = /nvidia'; a = a \|\| 'ampere'/.test(workers) && /intel'; a = a \|\| 'gen-12lp'/.test(workers);
   assert(winDerive && wrkDerive, 'window and worker derive the same family defaults from webglVendor');
 
   // Emitted, and behind the same flag as WebGL: one GPU, one switch.

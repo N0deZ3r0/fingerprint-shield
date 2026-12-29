@@ -31,8 +31,10 @@
  * seven geometries at three fills (the middle of the range and both clamp boundaries)
  * against both ports, an identical flat-region rollback on four reads of a four-quadrant
  * canvas, 0 mismatches over 378 (font x text x width) combinations, and every one of the
- * sixteen exports either called or read out of the instance's memory — in well under a
- * second with no browser.
+ * exports either called or read out of the instance's memory — in well under a second
+ * with no browser. (Sixteen exports then; thirteen since the 2026-12-29 rebuild, which
+ * dropped emscripten's three stack/table internals that nothing here or in the loader
+ * touched.)
  *
  * NOT covered, deliberately: that protect.wasm reaches dist/. tools/pack.mjs proves that
  * today only because background.js:892 spells the name out; if that literal or the
@@ -63,8 +65,16 @@ const t = harness();
  * flags that reproduced the original. The gate is the behaviour below; the hash is the
  * notice that the behaviour needs re-reading.
  */
-const WASM_BYTES_EXPECTED = 4748;
-const WASM_SHA256 = '16dd3c58667bca48a20c6a9da8b7fd63bca8c82cd3b210e42ae0f335dc9da2f7';
+//
+// [FIX noise-wrote-colours-a-canvas-cannot-return] REBUILT 2026-12-29 from protect_c.source
+// with zig 0.17.1 (the command is in the .source header; two builds gave the same bytes).
+// The previous artifact was 4748 bytes, sha256 16dd3c58…2f7. What changed in behaviour is
+// only the 2D alpha rule (section 3, mixed alpha) and the dead should_skip_canvas_noise,
+// which now does what its source says (section 9); every other export was compared
+// against the old binary on the same inputs and is unchanged — the numbers pinned in
+// sections 7, 13, 14 (values) and 15 are the old binary's and still hold.
+const WASM_BYTES_EXPECTED = 3767;
+const WASM_SHA256 = 'd6d6383fa85580f8a1c58832d260ca40ad439215cc45b5532b56ff1999aa3521';
 
 const SEED = 0x12345678;
 const SEED2 = 0xDEADBEEF >>> 0;
@@ -346,6 +356,7 @@ t.section('3) canvas noise == the shipped JS fallback');
 /** mw/mw-canvas-audio.js:15 binds _getSessionSeed off MW; supplied as a parameter here so
  *  the two functions come out of the file untouched. */
 const jsCanvasAt = (seed) => safeFn(() => new Function('_getSessionSeed',
+  need(ca, '_snapUnpremul', 'mw/mw-canvas-audio.js (beside _hashPixelPosition)') + '\n' +
   need(ca, '_hashPixelPosition', 'mw/mw-canvas-audio.js (was :345)') + '\n' +
   need(ca, '_jsCanvasNoise', 'mw/mw-canvas-audio.js (was :402)') + '\n' +
   'return _jsCanvasNoise;')(() => seed));
@@ -396,6 +407,68 @@ for (const [w, h, ox, oy] of GEOMETRIES) {
     let alpha = true;
     for (let i = 3; i < a.data.length; i += 4) if (a.data[i] !== 255) alpha = false;
     t.assert(alpha, `${at}: the alpha channel is untouched (protect_c.source:165)`);
+  }
+}
+
+// [FIX noise-wrote-colours-a-canvas-cannot-return] Every fixture above is opaque, and at
+// alpha 255 the new rule is a no-op — so this is where it is compared. getImageData returns
+// the unpremultiplied value of premultiplied storage: a transparent pixel is always 0,0,0,
+// and a partly transparent one can only take values Chrome's own put/get round trip
+// produces. The three ports must agree on that too, byte for byte, and the result must be
+// a buffer a real canvas could have returned. The oracle below is written out here rather
+// than extracted: premultiply round(v*a/255), unpremultiply in float32 with round half to
+// even — the pair measured against Chromium 151 for every v and every alpha 1..254 with
+// zero mismatches, and the one a real canvas round trip confirmed on the wasm's output.
+{
+  const f32 = Math.fround, K = f32(1 / 255);
+  const canvasCanReturn = (v, a) => {
+    const p = Math.min(a, Math.round(v * a / 255));
+    const y = f32(f32(f32(p * K) * f32(1 / f32(a * K))) * 255);
+    const fl = Math.floor(y), fr = y - fl;
+    const o = Math.min(255, fr > 0.5 ? fl + 1 : fr < 0.5 ? fl : (fl & 1 ? fl + 1 : fl));
+    return o === v;
+  };
+  let rs = 7;
+  const rnd = () => (rs = (Math.imul(rs, 1664525) + 1013904223) >>> 0);
+  const mixed = (w, h) => {
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < data.length; i += 4) {
+      const r = rnd(), a = (r & 3) === 0 ? 0 : (r & 3) === 1 ? 255 : 1 + (r >>> 8) % 254;
+      for (let c = 0; c < 3; c++) {
+        // start from values a canvas could have returned, as getImageData always does
+        let v = a === 0 ? 0 : rnd() & 255;
+        if (a > 0 && a < 255) { while (!canvasCanReturn(v, a)) v = (v + 1) & 255; }
+        data[i + c] = v;
+      }
+      data[i + 3] = a;
+    }
+    return { width: w, height: h, data };
+  };
+  for (const [w, h, ox, oy] of [[16, 16, 0, 0], [7, 5, -3, 9], [32, 8, 1000, 2000]]) {
+    const at = `${w}x${h}@${ox},${oy} with mixed alpha`;
+    const base = mixed(w, h);
+    const a = { width: w, height: h, data: Uint8ClampedArray.from(base.data) }; if (W) W.addCanvasNoise(a, ox, oy);
+    const b = { width: w, height: h, data: Uint8ClampedArray.from(base.data) }; jsCanvas(b, ox, oy);
+    const c = Uint8ClampedArray.from(base.data); workerPix.n(c, w, h, ox, oy, true);
+    const dab = firstDiff(a.data, b.data), dac = firstDiff(a.data, c);
+    t.assert(dab === -1, `${at}: protect.wasm == mw/mw-canvas-audio.js _jsCanvasNoise byte for byte` +
+      (dab === -1 ? '' : ` — first difference at byte ${dab}: wasm ${a.data[dab]}, js ${b.data[dab]}`));
+    t.assert(dac === -1, `${at}: protect.wasm == mw/mw-workers.js _pixShim.n(…, true) byte for byte` +
+      (dac === -1 ? '' : ` — first difference at byte ${dac}: wasm ${a.data[dac]}, worker ${c[dac]}`));
+    let transparentColoured = 0, unreturnable = 0, partialNoised = 0, alphaMoved = 0;
+    for (let i = 0; i < a.data.length; i += 4) {
+      const al = base.data[i + 3];
+      if (a.data[i + 3] !== al) alphaMoved++;
+      if (al === 0 && (a.data[i] | a.data[i + 1] | a.data[i + 2])) transparentColoured++;
+      if (al > 0 && al < 255) {
+        for (let k = 0; k < 3; k++) if (!canvasCanReturn(a.data[i + k], al)) unreturnable++;
+        if (a.data[i] !== base.data[i] || a.data[i + 1] !== base.data[i + 1] || a.data[i + 2] !== base.data[i + 2]) partialNoised++;
+      }
+    }
+    t.eq(alphaMoved, 0, `${at}: the alpha channel is untouched`);
+    t.eq(transparentColoured, 0, `${at}: no transparent pixel comes back with a colour — a canvas never returns one`);
+    t.eq(unreturnable, 0, `${at}: every partly transparent channel holds a value a canvas can return at that alpha`);
+    t.assert(partialNoised > 0, `${at}: and the partly transparent pixels still carry noise (${partialNoised}) — the rule moves them onto returnable values, it does not switch them off`);
   }
 }
 
@@ -562,10 +635,11 @@ t.section('5) clamping, honestly');
 t.section('6) heap growth is really exercised');
 {
   // dev-wasm.html:128-133 labels a 512x512 buffer "malloc + heap growth". Measured: initial
-  // memory is 16,777,216 bytes and 512*512*4 is 1,048,576, so malloc returns ptr 526632 and
-  // emscripten_notify_memory_growth is never called — the case exercises malloc and nothing
-  // else. 2100*2100*4 is 17,640,000, which does not fit, and there the import fires exactly
-  // once and memory ends at 18,219,008.
+  // memory is 16,777,216 bytes and 512*512*4 is 1,048,576, so malloc returns a pointer just
+  // past the data segment and emscripten_notify_memory_growth is never called — the case
+  // exercises malloc and nothing else. 2100*2100*4 is 17,640,000, which does not fit, and
+  // there the import fires exactly once and memory ends at 17,760,256 (18,219,008 under the
+  // emscripten allocator before the 2026-12-29 rebuild).
   //
   // What that buys is the assertion underneath: growth DETACHES the old ArrayBuffer, so
   // HEAPU8 is dead the moment malloc grows, and the copy at background.js:1158-1160 would
@@ -715,13 +789,14 @@ const seedInstance = (asm, seed) => {
   // would leave three true-sounding comments describing a file that no longer has them.
   const names = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
   t.eq(names.join(','),
-    '__indirect_function_table,_emscripten_stack_restore,_initialize,add_audio_noise,' +
-    'add_canvas_noise,emscripten_stack_get_current,free,get_fake_shader_precision,malloc,' +
+    '_initialize,add_audio_noise,add_canvas_noise,free,get_fake_shader_precision,malloc,' +
     'memory,normalize_timing,seed_random,set_locale,should_skip_canvas_noise,' +
     'substitute_text_metrics,substitute_text_width',
-    'protect.wasm exports exactly the 16 names measured 2026-09-10, _initialize included ' +
-    '(the rebuilt init name, background.js:1120-1127) — dropping should_skip_canvas_noise, ' +
-    'which protect_c.source:175 invites, is a deliberate two-part change and moves this line');
+    'protect.wasm exports exactly these 13 names (2026-12-29 rebuild: the 16 of 2026-09-10 ' +
+    'less __indirect_function_table, _emscripten_stack_restore and ' +
+    'emscripten_stack_get_current, emscripten internals the loader never read) — ' +
+    'dropping should_skip_canvas_noise, which protect_c.source invites, is a deliberate ' +
+    'two-part change and moves this line');
 
   const { asm, grows } = freshInstance();
   t.eq(asm.memory.buffer.byteLength, 16777216,
@@ -750,8 +825,8 @@ const seedInstance = (asm, seed) => {
   t.assert(big > 0, 'malloc(17,640,000) succeeds');
   t.eq(grows(), 1,
     'and notifies growth exactly once — 17.64 MB does not fit in the 16 MB initial memory');
-  t.eq(asm.memory.buffer.byteLength, 18219008,
-    'taking linear memory to 18,219,008 bytes (measured 2026-09-10 on a fresh instance; the ' +
+  t.eq(asm.memory.buffer.byteLength, 17760256,
+    'taking linear memory to 17,760,256 bytes (measured 2026-12-29 on a fresh instance; the ' +
     'number depends on allocator history, which is why this instance has none)');
   asm.free(big);
 
@@ -781,24 +856,22 @@ t.section('9) the binary and the C have drifted, and here is where');
   // REAL behaviour is pinned here, and a rebuild that changes it becomes visible instead of
   // being absorbed by a comment nobody re-measures. protect_c.source:14-15 and :177-188 now say
   // the same thing.
+  // [FIX noise-wrote-colours-a-canvas-cannot-return] UPDATE 2026-12-29: the binary is now
+  // BUILT from protect_c.source, so the drift recorded above is gone — the old binary's
+  // "1 while unseeded / 1 for a degenerate rectangle" was a body the source no longer had.
+  // Rebuilt, the export is the stub the source says it is: 0 for everything, seeded or not,
+  // on every call. Still pinned, so the next rebuild that changes it is visible here.
   const { asm } = freshInstance();
   for (const [w, h] of [[0, 0], [1, 1], [50, 50], [100, 100], [33, 33], [-5, 7]]) {
-    t.eq(asm.should_skip_canvas_noise(w, h), 1,
-      `unseeded, should_skip_canvas_noise(${w}, ${h}) is 1 — protect_c.source:170-191 says ` +
-      'the compiled body is `return 0` unconditionally, and it is not');
+    t.eq(asm.should_skip_canvas_noise(w, h), 0,
+      `unseeded, should_skip_canvas_noise(${w}, ${h}) is 0 — the \`return 0\` of protect_c.source`);
   }
   seedInstance(asm, SEED);
   for (const pass of ['first', 'second']) {
-    for (const [w, h] of [[0, 0], [-5, 7], [0, 5], [5, 0]]) {
-      t.eq(asm.should_skip_canvas_noise(w, h), 1,
-        `seeded, should_skip_canvas_noise(${w}, ${h}) is 1 on the ${pass} call — a ` +
-        'degenerate rectangle');
-    }
-    for (const [w, h] of [[1, 1], [32, 32], [33, 33], [50, 50], [99, 99], [200, 200]]) {
+    for (const [w, h] of [[0, 0], [-5, 7], [0, 5], [5, 0], [1, 1], [32, 32], [33, 33], [50, 50], [99, 99], [200, 200]]) {
       t.eq(asm.should_skip_canvas_noise(w, h), 0,
-        `seeded, should_skip_canvas_noise(${w}, ${h}) is 0 on the ${pass} call — and the ` +
-        'same on both calls, so the (w,h) cache mw/mw-canvas-audio.js:527 warns about is ' +
-        'not in this binary either');
+        `seeded, should_skip_canvas_noise(${w}, ${h}) is 0 on the ${pass} call — no (w,h) ` +
+        'cache, no degenerate-rectangle case');
     }
   }
 }
@@ -914,7 +987,9 @@ t.section('14) the tz and lang arguments reach the binary');
   // one occurrence each, 64 bytes apart, which is `static char g_timezone[64]` followed by
   // `static char g_language[64]`. The addresses are pinned rather than re-scanned so that
   // a rebuild moving the data segment is a named failure here and not a silent re-aim.
-  const G_TZ = 1056, G_LANG = G_TZ + 64;
+  // Re-measured 2026-12-29 after the rebuild, which puts the data segment above the 64 KB
+  // stack: 65552 and 65616 (was 1056 / 1120).
+  const G_TZ = 65552, G_LANG = G_TZ + 64;
   const DEFAULT_TZ = 'Europe/Tallinn';
   const DEFAULT_LANG = 'et-EE,et;q=0.9,ru;q=0.8,en;q=0.7';
   const cstr = (mem, at, cap) => {
@@ -961,8 +1036,8 @@ t.section('14) the tz and lang arguments reach the binary');
 // ---- 15) the four exports the wrapper no longer calls ------------------------
 t.section('15) the four exports the wrapper no longer calls');
 {
-  // [FIX four-exports-were-pinned-by-name-and-called-by-nothing] Section 8 pins all
-  // sixteen export NAMES; four of them had no body pinned anywhere — add_audio_noise,
+  // [FIX four-exports-were-pinned-by-name-and-called-by-nothing] Section 8 pins every
+  // export NAME (sixteen then, thirteen now); four of them had no body pinned anywhere — add_audio_noise,
   // normalize_timing, substitute_text_metrics and set_locale (that last one is section 14
   // above). Section 10's HOWTO tells the next person that re-pinning the hash is correct
   // "only after every equivalence section above still passes against the new binary", and

@@ -1,7 +1,13 @@
+#ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+#else
+/* Built freestanding with zig cc / clang for wasm32 (see "Build" below): no libc, no
+ * emscripten headers. malloc, free and _initialize are defined in this file. */
+#define EMSCRIPTEN_KEEPALIVE __attribute__((used))
+#endif
+#include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
-#include <string.h>
 
 /*
  * protect_c.source — WASM noise aligned with main-world.js
@@ -11,12 +17,29 @@
  * Seed:   g_seed[0] = domain noiseSeed from JS (seed_random)
  *
  * Exports used by background.js loadWasmToMain wrapper:
- *   seed_random, add_canvas_noise, should_skip_canvas_noise (DEAD; binary
- *     returns 1 unseeded / 1 on w<=0||h<=0 / 0 — see below),
+ *   seed_random, add_canvas_noise, should_skip_canvas_noise (DEAD; returns 0),
  *   substitute_text_width, substitute_text_metrics, add_audio_noise,
  *   normalize_timing, set_locale, get_fake_shader_precision
  *
- * Build (example):
+ * Build (the shipped protect.wasm, 2026-12-29 — zig 0.17.1, whose clang and wasm-ld do
+ * the work; no emsdk needed). tools/build-wasm.sh runs exactly this:
+ *   zig cc -x c protect_c.source -target wasm32-freestanding -O2 -s -nostdlib \
+ *     -Wl,--no-entry -Wl,-z,stack-size=65536 \
+ *     -Wl,--initial-memory=16777216 -Wl,--max-memory=2147483648 \
+ *     -Wl,--export=_initialize -Wl,--export=malloc -Wl,--export=free \
+ *     -Wl,--export=seed_random -Wl,--export=add_canvas_noise \
+ *     -Wl,--export=should_skip_canvas_noise -Wl,--export=substitute_text_width \
+ *     -Wl,--export=substitute_text_metrics -Wl,--export=add_audio_noise \
+ *     -Wl,--export=normalize_timing -Wl,--export=set_locale \
+ *     -Wl,--export=get_fake_shader_precision \
+ *     -o protect.wasm
+ * Freestanding because zig's own libc allocator grows memory WITHOUT telling anyone, and
+ * the loader in background.js rebuilds its HEAPU8 views only when
+ * env.emscripten_notify_memory_growth fires; the allocator below fires it. That import is
+ * the module's only one, the same shape as the emscripten STANDALONE_WASM build before it,
+ * and 16 MB initial / 2 GB maximum memory is that build's layout too.
+ *
+ * Older emscripten build (kept for reference):
  *   emcc protect_c.source -O3 \
  *     -s STANDALONE_WASM=1 \
  *     -s EXPORTED_FUNCTIONS='["_seed_random","_add_canvas_noise","_should_skip_canvas_noise","_substitute_text_width","_substitute_text_metrics","_add_audio_noise","_normalize_timing","_set_locale","_get_fake_shader_precision","_malloc","_free","_memory"]' \
@@ -27,39 +50,117 @@
  * If your pipeline uses classic emscripten JS glue, drop STANDALONE_WASM
  * and keep the same EXPORTED_FUNCTIONS (without leading underscore as needed).
  *
- * PROVENANCE OF THE SHIPPED protect.wasm — measured 2026-09-10, not instructions.
- *   * The emsdk/emcc version that produced it is NOT KNOWN. The block above is an
- *     example, and it is shape-consistent with the artifact; it is not a record of
- *     what was run.
- *   * The artifact is 4748 bytes, sha256
- *     16dd3c58667bca48a20c6a9da8b7fd63bca8c82cd3b210e42ae0f335dc9da2f7.
- *   * It carries NO custom sections at all (section ids present: 1,2,3,4,5,6,7,9,
- *     12,10,11), so the producers record is stripped and the toolchain version
- *     cannot be read back out of the file.
- *   * Its single import is env.emscripten_notify_memory_growth and its init export
- *     is _initialize. That is the STANDALONE_WASM shape, which identifies it as the
- *     rebuild described at background.js:1058-1068 and :1120-1127 — NOT the emcc
- *     3.1.6 non-standalone build at background.js:1054-1057, which imported
- *     emscripten_resize_heap and exported __wasm_call_ctors.
- *   * Byte-for-byte reproducibility across emsdk versions is NOT claimed. The
- *     evidence against claiming it is in this repository: background.js:1058-1061
- *     records a rebuild with the same emcc and a different flag set changing the
- *     import name, and the author unable to find the flags that reproduced the
- *     original.
- *   * The gate is therefore behavioural, not a byte compare: test/wasmparity.mjs
- *     runs the shipped binary against the shipped JS ports in mw/mw-canvas-audio.js
- *     and mw/mw-workers.js and pins the size, the hash, the import and the 16
+ * PROVENANCE OF THE SHIPPED protect.wasm — rebuilt 2026-12-29 FROM THIS FILE.
+ *   * Built with the zig command above (zig 0.17.1, its bundled clang/wasm-ld). Two builds
+ *     gave identical bytes: 3767 bytes, sha256
+ *     d6d6383fa85580f8a1c58832d260ca40ad439215cc45b5532b56ff1999aa3521.
+ *   * One import, env.emscripten_notify_memory_growth; init export _initialize; 16 MB
+ *     initial / 2 GB maximum memory — the layout of the emscripten STANDALONE_WASM build it
+ *     replaces, so background.js's loader needs no change. Thirteen exports: that build's
+ *     sixteen less __indirect_function_table, _emscripten_stack_restore and
+ *     emscripten_stack_get_current, which nothing read.
+ *   * Behaviour against the previous artifact (4748 bytes, sha256 16dd3c58…2f7, toolchain
+ *     unknown), compared on the same inputs in Chromium 151: canvas noise identical on
+ *     every opaque pixel; substitute_text_width / _metrics, normalize_timing and
+ *     add_audio_noise identical; what differs is deliberate — the alpha rule in
+ *     add_canvas_noise, NaN no longer passing through add_audio_noise as NaN samples, and
+ *     should_skip_canvas_noise now being the `return 0` written below (the old binary
+ *     returned 1 while unseeded, a body this file no longer had).
+ *   * The gate is still behavioural: test/wasmparity.mjs runs the binary against the JS
+ *     ports in mw/mw-canvas-audio.js and mw/mw-workers.js and pins size, hash, import and
  *     export names.
  */
 
 #define SEED_WORDS 8
 
+#ifndef __EMSCRIPTEN__
+/* ---------- heap (freestanding build only; emscripten brings its own) ----------
+ *
+ * The loader's use is narrow: malloc a pixel buffer or two short strings, call, free them
+ * all before returning to JS. A first-fit list over [heap_lo, heap_hi) is plenty: 16-byte
+ * header holding the block size with bit 0 = in use, payload 16-byte aligned, free
+ * neighbours merged on the next walk, a free block at the top handed back to the top.
+ * Growth goes through memory.grow and is then announced, because a grow detaches the
+ * ArrayBuffer every view in background.js was built on.
+ */
+__attribute__((import_module("env"), import_name("emscripten_notify_memory_growth")))
+void emscripten_notify_memory_growth(size_t memory_index);
+
+extern unsigned char __heap_base;
+
+#define WASM_PAGE 65536u
+#define BLK_HDR 16u
+static uintptr_t g_heap_lo = 0, g_heap_hi = 0;
+
+static int heap_reserve(uintptr_t end) {
+    uintptr_t have = (uintptr_t)__builtin_wasm_memory_size(0) * WASM_PAGE;
+    if (end <= have) return 1;
+    uintptr_t pages = (end - have + WASM_PAGE - 1u) / WASM_PAGE;
+    if (__builtin_wasm_memory_grow(0, pages) == (size_t)-1) return 0;
+    emscripten_notify_memory_growth(0);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+void *malloc(size_t n) {
+    if (!g_heap_lo) g_heap_lo = g_heap_hi = ((uintptr_t)&__heap_base + 15u) & ~(uintptr_t)15u;
+    if (n > 0x7FFF0000u) return 0;
+    uintptr_t need = ((uintptr_t)n + BLK_HDR + 15u) & ~(uintptr_t)15u;
+    uintptr_t b = g_heap_lo;
+    while (b < g_heap_hi) {
+        uintptr_t sz = *(uintptr_t *)b;
+        if (!(sz & 1u)) {
+            uintptr_t nx = b + sz;
+            while (nx < g_heap_hi && !(*(uintptr_t *)nx & 1u)) { sz += *(uintptr_t *)nx; nx = b + sz; }
+            if (nx >= g_heap_hi) { g_heap_hi = b; break; }      /* free run reaches the top */
+            *(uintptr_t *)b = sz;
+            if (sz >= need) {
+                if (sz - need >= 2u * BLK_HDR) { *(uintptr_t *)(b + need) = sz - need; sz = need; }
+                *(uintptr_t *)b = sz | 1u;
+                return (void *)(b + BLK_HDR);
+            }
+        }
+        b += sz & ~(uintptr_t)1u;
+    }
+    b = g_heap_hi;
+    if (need > UINTPTR_MAX - b || !heap_reserve(b + need)) return 0;
+    *(uintptr_t *)b = need | 1u;
+    g_heap_hi = b + need;
+    return (void *)(b + BLK_HDR);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void free(void *ptr) {
+    if (!ptr) return;
+    uintptr_t b = (uintptr_t)ptr - BLK_HDR;
+    uintptr_t sz = *(uintptr_t *)b & ~(uintptr_t)1u;
+    *(uintptr_t *)b = sz;
+    if (b + sz == g_heap_hi) g_heap_hi = b;
+}
+
+/* Reactor init. Every static here is constant-initialised into the data segment, so there
+ * is nothing to run; the export stays because the loader calls it. */
+EMSCRIPTEN_KEEPALIVE
+void _initialize(void) {}
+#endif
+
+/* strncpy(dst, src, cap - 1) followed by dst[cap - 1] = 0, without a libc. */
+static void copy_cstr(char *dst, const char *src, size_t cap) {
+    size_t i = 0;
+    for (; i + 1 < cap && src[i]; i++) dst[i] = src[i];
+    for (; i < cap; i++) dst[i] = 0;
+}
+
 static uint32_t g_seed[SEED_WORDS] = {0};
 static atomic_int g_seeded = 0;
 static atomic_int g_canvas_ready = 0;
 
-static char g_timezone[64] = "Europe/Tallinn";
-static char g_language[64] = "et-EE,et;q=0.9,ru;q=0.8,en;q=0.7";
+/* Written by set_locale and read by nothing in this file, which is exactly what lets an
+ * optimiser delete them and turn set_locale into a no-op — measured on the first clang
+ * rebuild. `used` keeps both arrays and every store into them, so the locale the loader
+ * passes is in linear memory where test/wasmparity.mjs section 14 reads it back. */
+__attribute__((used)) static char g_timezone[64] = "Europe/Tallinn";
+__attribute__((used)) static char g_language[64] = "et-EE,et;q=0.9,ru;q=0.8,en;q=0.7";
 
 /* ---------- utils ---------- */
 
@@ -124,12 +225,51 @@ static inline uint32_t session_seed(void) {
  *   B += ((h>>>8) & 3) - 1
  */
 static inline uint32_t hash_pixel_position(int abs_x, int abs_y, uint32_t seed) {
+    /* [FIX signed-overflow-in-the-hash] (abs_x + 1) * 0x27D4EB2F was a SIGNED int multiply
+     * (the constant fits in int) and overflows for any x past 3 — undefined behaviour the
+     * optimiser is free to exploit. Unsigned arithmetic wraps by definition, which is what
+     * the JS port's ToInt32 does. Same bits, now guaranteed. */
     uint32_t h = seed
-        ^ (uint32_t)((abs_x + 1) * 0x27D4EB2F)
-        ^ (uint32_t)((abs_y + 1) * 0x85EBCA6B);
+        ^ ((uint32_t)(abs_x + 1) * 0x27D4EB2Fu)
+        ^ ((uint32_t)(abs_y + 1) * 0x85EBCA6Bu);
     h = imul32(h ^ (h >> 15), 0x2545F491u);
     h = h ^ (h >> 13);
     return h;
+}
+
+/*
+ * [FIX noise-wrote-colours-a-canvas-cannot-return] A 2D canvas stores PREMULTIPLIED
+ * colour, and getImageData hands back the unpremultiplied value. Two consequences the noise
+ * ignored, both measured on Chromium 151 against a clean browser, one 240x100 scene:
+ *
+ *   alpha == 0      the colour is always 0,0,0 — there is nothing to unpremultiply.
+ *                   clean 0 such pixels with any colour; ours ~400.
+ *   0 < alpha < 255 only the values unpremul(p, alpha), p = 0..alpha, can come back.
+ *                   clean 6 channel values outside that set (of ~22,000); ours ~4,800.
+ *
+ * Either is a one-loop check for any page. So a transparent pixel is left alone, and a
+ * partly transparent one is snapped to what Chrome's own putImageData/getImageData round
+ * trip would return for it: premultiply as Chrome stores (round(v*a/255)), unpremultiply as
+ * Skia's raster pipeline reads it back (float32, 1/a, round half to even). That pair was
+ * fitted against Chrome itself — every v in 0..255 for every alpha in 1..254 — with zero
+ * mismatches, and the snap is idempotent and leaves every real value where it is. Opaque
+ * pixels are untouched by it. The JS ports in mw/mw-canvas-audio.js and mw/mw-workers.js
+ * do the same arithmetic step for step.
+ */
+static inline int unpremul_u8(int p, int a) {
+    const float k = 1.0f / 255.0f;
+    float af = (float)a * k;
+    float inv = (float)(1.0 / (double)af);
+    float r = ((float)p * k) * inv;
+    float y = r * 255.0f;
+    int o = (int)__builtin_rintf(y);          /* f32.nearest: ties to even */
+    return o > 255 ? 255 : o;
+}
+
+static inline int snap_unpremul(int v, int a) {
+    int p = (2 * v * a + 255) / 510;          /* round(v * a / 255) */
+    if (p > a) p = a;
+    return unpremul_u8(p, a);
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -154,14 +294,25 @@ void add_canvas_noise(uint8_t *pixels, int w, int h, int stride, size_t buffer_s
             if (off64 + 3 >= (uint64_t)needed) continue;
             size_t off = (size_t)off64;
 
+            int a = (int)pixels[off + 3];
+            if (a == 0) continue;             /* fully transparent: always 0,0,0 */
+
             uint32_t hh = hash_pixel_position(abs_x, abs_y, seed);
             int dr = (int)(hh & 3u) - 1;
             int dg = (int)((hh >> 4) & 3u) - 1;
             int db = (int)((hh >> 8) & 3u) - 1;
 
-            pixels[off]     = (uint8_t)clamp_u8((int)pixels[off]     + dr);
-            pixels[off + 1] = (uint8_t)clamp_u8((int)pixels[off + 1] + dg);
-            pixels[off + 2] = (uint8_t)clamp_u8((int)pixels[off + 2] + db);
+            int nr = clamp_u8((int)pixels[off]     + dr);
+            int ng = clamp_u8((int)pixels[off + 1] + dg);
+            int nb = clamp_u8((int)pixels[off + 2] + db);
+            if (a < 255) {
+                nr = snap_unpremul(nr, a);
+                ng = snap_unpremul(ng, a);
+                nb = snap_unpremul(nb, a);
+            }
+            pixels[off]     = (uint8_t)nr;
+            pixels[off + 1] = (uint8_t)ng;
+            pixels[off + 2] = (uint8_t)nb;
             /* alpha untouched */
         }
     }
@@ -174,17 +325,8 @@ int should_skip_canvas_noise(int w, int h) {
      * Kept as export stub (always 0) so old/new glue that still links the symbol is safe.
      * JS no longer calls this. Safe to drop from EXPORTED_FUNCTIONS on next wasm rebuild.
      *
-     * MEASURED 2026-09-10 against the shipped protect.wasm: this export returns 1
-     * while unseeded and 1 for w<=0 or h<=0, 0 otherwise — the compiled body is NOT
-     * the `return 0` below. The binary predates this edit (or the edit was made
-     * without a rebuild). The body is left alone deliberately: changing it would
-     * produce a .source that still does not match the binary while now LOOKING like
-     * it does. Harmless either way — nothing CALLS the export. Outside the definition
-     * on the line above this comment and the -s EXPORTED_FUNCTIONS list at :22, every
-     * reference in the tree is a comment: :14 here, background.js:1163 and
-     * mw/mw-canvas-audio.js:527 — and that last one describes a THIRD behaviour, a
-     * first-(w,h) cache, which the binary does not implement either: 50x50 returns 0
-     * on both the first and the second call.
+     * Until 2026-12-29 the shipped binary did NOT match this body (it returned 1 while
+     * unseeded and for w<=0 || h<=0). It is built from this file now, so it does.
      * Pinned by test/wasmparity.mjs so a rebuild that changes it is visible. */
     (void)w; (void)h;
     return 0;
@@ -227,7 +369,7 @@ void add_audio_noise(float *samples, int n, float level) {
     if (!atomic_load_explicit(&g_seeded, memory_order_acquire)) return;
 
     float scale = level;
-    if (scale <= 0.0f) scale = 0.0003f;
+    if (!(scale > 0.0f)) scale = 0.0003f;     /* also NaN: it would have written NaN samples */
     if (scale > 0.01f) scale = 0.01f;
 
     uint32_t seed = session_seed() ^ 0x4155444Fu; /* 'AUDO' domain split */
@@ -247,6 +389,7 @@ void add_audio_noise(float *samples, int n, float level) {
 EMSCRIPTEN_KEEPALIVE
 double normalize_timing(double ms) {
     if (!atomic_load_explicit(&g_seeded, memory_order_acquire)) return ms;
+    if (ms != ms) return ms;                  /* NaN in, NaN out: (uint32_t)NaN is undefined */
     if (ms < 0.0) ms = 0.0;
     if (ms > 4294967.0) ms = 4294967.0;
 
@@ -262,14 +405,8 @@ double normalize_timing(double ms) {
 
 EMSCRIPTEN_KEEPALIVE
 void set_locale(const char *tz, const char *lang) {
-    if (tz && tz[0]) {
-        strncpy(g_timezone, tz, sizeof(g_timezone) - 1);
-        g_timezone[sizeof(g_timezone) - 1] = 0;
-    }
-    if (lang && lang[0]) {
-        strncpy(g_language, lang, sizeof(g_language) - 1);
-        g_language[sizeof(g_language) - 1] = 0;
-    }
+    if (tz && tz[0]) copy_cstr(g_timezone, tz, sizeof(g_timezone));
+    if (lang && lang[0]) copy_cstr(g_language, lang, sizeof(g_language));
 }
 
 EMSCRIPTEN_KEEPALIVE

@@ -194,7 +194,7 @@ try {
   const stored = await sw.evaluate(async () => {
     const st = await chrome.storage.local.get(['afp_csp_rewrite', 'afp_csp_noblob', 'afp_csp_tte', 'afp_csp_tt']);
     const rules = await chrome.declarativeNetRequest.getDynamicRules();
-    return { st, csp: rules.filter((r) => r.id >= 1200 && r.id < 1300).map((r) => ({ id: r.id, hosts: r.condition.requestDomains, value: r.action.responseHeaders[0].value })) };
+    return { st, csp: rules.filter((r) => r.id >= 1200 && r.id < 1300).map((r) => ({ id: r.id, hosts: r.condition.requestDomains, rx: r.condition.regexFilter, value: r.action.responseHeaders[0].value })) };
   });
   const rw = stored.st.afp_csp_rewrite && stored.st.afp_csp_rewrite['127.0.0.1'];
   assert(typeof rw === 'string' && rw.length > 0, 'the rewritten header value is stored for the host');
@@ -204,6 +204,15 @@ try {
   assert(/require-trusted-types-for 'script'/.test(rw), 'and the trusted-types header is kept');
   eq(stored.csp.length, 1, 'one dynamic rule was built');
   eq(stored.csp[0] && stored.csp[0].hosts.join(), '127.0.0.1', 'scoped to the host');
+  // [FIX csp-rewrite-reached-every-subdomain] requestDomains alone also matches every
+  // subdomain; the regex is what keeps the rule on this exact host.
+  {
+    const rx = new RegExp((stored.csp[0] && stored.csp[0].rx) || '^$');
+    assert(rx.test('http://127.0.0.1:8080/page') && rx.test('https://127.0.0.1/'),
+      'the rule matches the host itself, with or without a port');
+    assert(!rx.test('https://sub.127.0.0.1/') && !rx.test('https://127.0.0.1.evil.test/'),
+      'and nothing else — not a subdomain, not a longer name that starts with it');
+  }
   assert(!ofHost(stored.st.afp_csp_noblob), 'the host was forgotten by the blob-refusing list');
   await popup.close();
   await site.close();

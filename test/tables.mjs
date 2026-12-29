@@ -200,9 +200,21 @@ for (const k of gpuKeys) {
     : /apple/.test(glText) ? 'apple' : 'unknown';
   t.eq(g.webgpu.vendor, glFamily, `${k}: WebGPU vendor matches the family in the WebGL strings`);
 
-  // architecture is per-family: Chrome reports xe-lpg / gen-9 for Intel and ampere for
+  // architecture is per-family: Chrome reports gen-9 / gen-12lp for Intel and ampere for
   // Ampere NVIDIA. A value from the wrong family is the same contradiction one field over.
-  const ARCH_BY_FAMILY = { intel: ['gen-9', 'xe-lpg', 'xe-hpg'], nvidia: ['ampere', 'ada', 'turing'], amd: ['rdna-2', 'rdna-3', ''] };
+  // The names are Dawn's gpu_info.json families as Chrome spells them (all present in
+  // Chromium 151's chrome.dll); "xe-hpg" and "ada" are not among them — DG2 Arc is
+  // "gen-12hp" and Ada is "lovelace".
+  const ARCH_BY_FAMILY = { intel: ['gen-9', 'gen-12lp', 'gen-12hp', 'xe-lpg'], nvidia: ['ampere', 'lovelace', 'turing'], amd: ['rdna-2', 'rdna-3', ''] };
+  // [FIX iris-xe-claimed-meteor-lake] And WITHIN the family the generation has to be the one
+  // the PCI id in the renderer string belongs to (Dawn masks Intel ids with 0xFF00).
+  const INTEL_ARCH_BY_ID = { 0x3E00: 'gen-9', 0x9A00: 'gen-12lp', 0x4600: 'gen-12lp', 0x4900: 'gen-12lp', 0xA700: 'gen-12lp', 0x7D00: 'xe-lpg' };
+  const pci = /\(0x([0-9A-Fa-f]{8})\)/.exec(g.unmaskedRenderer);
+  if (g.webgpu.vendor === 'intel' && pci) {
+    const want = INTEL_ARCH_BY_ID[parseInt(pci[1], 16) & 0xFF00];
+    t.assert(!want || want === g.webgpu.architecture,
+      `${k}: architecture "${g.webgpu.architecture}" is the generation of PCI id 0x${pci[1]} (${want})`);
+  }
   const allowed = ARCH_BY_FAMILY[g.webgpu.vendor];
   t.assert(!allowed || allowed.indexOf(g.webgpu.architecture) !== -1,
     `${k}: architecture "${g.webgpu.architecture}" belongs to vendor "${g.webgpu.vendor}"`);

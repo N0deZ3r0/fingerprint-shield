@@ -843,7 +843,7 @@
         webglVendor: 'Google Inc. (Intel)',
         webglRenderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)',
         webgpuVendor: 'intel',
-        webgpuArchitecture: 'xe-lpg',
+        webgpuArchitecture: 'gen-12lp',   // Iris Xe 0x9A49 is Dawn's "Gen 12 LP" — see GPU_DATA.intel_iris
         webgpuDevice: '',
         webgpuDescription: '',
         timezone: 'America/New_York',
@@ -931,6 +931,18 @@
     // Function.prototype.toString ниже по файлу не пострадала — this там
     // будет ссылкой на сам Proxy, который мы регистрируем в _nativeFns.
     var _nativeFns = new WeakSet();
+    // [FIX tostring-answered-with-its-own-name] The source text each masked function owns,
+    // by identity. fakeToString used to answer its OWN string for every member of
+    // _nativeFns, so one masked function's toString read through another said the wrong
+    // name. Measured, clean Chromium 151 against this build, one line:
+    //
+    //   navigator.bluetooth.getAvailability.toString.call(navigator.keyboard.getLayoutMap)
+    //     clean  "function getLayoutMap() { [native code] }"
+    //     ours   "function getAvailability() { [native code] }"
+    //
+    // A native toString is ONE function that answers for whichever function it is handed.
+    // The masked constructors (_mnCtor) are registered here too, for the same reason.
+    var _nativeNs = new WeakMap();
     // Captured once, before anything can replace it: _mn used to re-read
     // Function.prototype.toString on every call.
     var _TRUE_FN_TOSTRING = Function.prototype.toString;
@@ -1003,14 +1015,63 @@
     // writable — инвариант для writable-свойств мягче и разрешает get-trap
     // подставлять другое значение. Простая одноразовая function() {} как
     // донор вместо Object.
-    var _CTOR_SHAPE_DONOR = function() {}; // безобидный, простой донор формы (НЕ Object — см. фикс выше)
+    // The donor is still a plain function, for the reason above, but it is made per call in
+    // _mnCtor now — see [FIX ctor-statics-were-enumerable-and-prototype-writable].
     // [FIX ctor-length-was-our-wrappers] nativeLen — длина ОРИГИНАЛЬНОГО
     // конструктора. Без неё get-трап пробрасывал обращение к нашей обёртке, и
     // .length совпадал с числом её параметров, а не нативным. Замер против
     // непатченного scope: Intl.Locale отдавал 2 вместо нативной 1 (обёртка
     // объявлена как function Locale(tag, options)). Для DateTimeFormat совпадало
     // случайно — там нативная длина тоже 2.
-    function _mnCtor(ctor, displayName, nativeLen) {
+    // [FIX ctor-statics-were-enumerable-and-prototype-writable] `orig`, when given, is the
+    // native constructor being replaced, and its statics and its `prototype` are copied onto
+    // `ctor` the way the native has them. Every site used to put statics on with plain
+    // assignment and left `prototype` as a user function has it. Measured, clean Chromium
+    // 151 against this build:
+    //
+    //                                               clean               ours
+    //   Object.keys(Date)                           []                  ["UTC","now","parse"]
+    //   Object.getOwnPropertyNames(Date)            …prototype,now,     …prototype,UTC,
+    //                                               parse,UTC           now,parse
+    //   Object.keys(Intl.DateTimeFormat)            []                  ["supportedLocalesOf"]
+    //   getOwnPropertyDescriptor(Date,'prototype')  writable false      writable true
+    //
+    // and the same `prototype` row for every Intl constructor, FontFace and
+    // MutationObserver. `Object.keys(Date).length` is a one-line tamper test, and a
+    // writable `prototype` let a page REPLACE Date.prototype, which no browser allows.
+    //
+    // The donor is per call now. A read-only `prototype` can only be reported if the proxy
+    // TARGET carries the same value read-only too (the [[GetOwnProperty]] invariant), and a
+    // donor shared by every masked constructor cannot carry every constructor's prototype.
+    function _ctorShapeFrom(ctor, orig, donor) {
+        var keys;
+        try { keys = Reflect.ownKeys(orig); } catch (eK) { return; }
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (k === 'length' || k === 'name' || k === 'prototype') continue;
+            try {
+                var nd = Reflect.getOwnPropertyDescriptor(orig, k);
+                if (!nd) continue;
+                // A value the site put there itself wins (Date.parse is our wrapper); the
+                // ATTRIBUTES and the ORDER are the native's, so it is re-added in order.
+                var mine = Reflect.getOwnPropertyDescriptor(ctor, k);
+                if (mine && 'value' in mine && 'value' in nd) nd.value = mine.value;
+                if (mine) delete ctor[k];
+                Reflect.defineProperty(ctor, k, nd);
+                // A non-configurable static can only be reported if the target has it too.
+                if (nd.configurable === false) Reflect.defineProperty(donor, k, nd);
+            } catch (eS) {}
+        }
+        try {
+            var pd = Reflect.getOwnPropertyDescriptor(orig, 'prototype');
+            if (pd && 'value' in pd && pd.writable === false) {
+                var pv = ctor.prototype;
+                Reflect.defineProperty(ctor, 'prototype', { value: pv, writable: false });
+                Reflect.defineProperty(donor, 'prototype', { value: pv, writable: false });
+            }
+        } catch (eP) {}
+    }
+    function _mnCtor(ctor, displayName, nativeLen, orig) {
         var name = displayName || ctor.name || '';
         var len = (typeof nativeLen === 'number') ? nativeLen : ctor.length;
         var ns = 'function ' + name + '() { [native code] }';
@@ -1024,8 +1085,20 @@
         // .length берутся оттуда же (0 — как у Function.prototype.toString).
         // _mn объявлена ниже в файле, но это function declaration — она поднята
         // и доступна к моменту ВЫЗОВА _mnCtor.
-        var fakeToString = _mn(({ toString: function toString() { return ns; } }).toString);
-        var proxy = new Proxy(_CTOR_SHAPE_DONOR, {
+        // [FIX tostring-answered-with-its-own-name] Answers for whatever it is handed, as the
+        // native does: `Date.toString.call(Math.max)` said "function Date() …".
+        var proxy;
+        // [FIX ctor-tostring-was-not-its-own-tostring] This used to be a masked FUNCTION
+        // answering toString — so Date.toString.toString was that mask's own toString,
+        // a different object, where natively both are Function.prototype.toString:
+        //   Date.toString.toString === Date.toString   → false here, true natively.
+        // The toString of any _mn mask is exactly what is wanted instead: it answers from
+        // _nativeNs for every masked receiver (this proxy is registered there below), the
+        // engine for everything else, and its own toString is itself.
+        var fakeToString = _mn(function toString() {}).toString;
+        var donor = function () {};
+        if (typeof orig === 'function') _ctorShapeFrom(ctor, orig, donor);
+        proxy = new Proxy(donor, {
             construct: function(_t, args, newTarget) {
                 // see [FIX extension-id-leaked-through-error-stacks] at _stripOwnFrames:
                 // `new Intl.Segmenter('!!!')` threw a RangeError whose stack named this file.
@@ -1069,10 +1142,36 @@
             defineProperty: function(_t, prop, desc) {
                 return Reflect.defineProperty(ctor, prop, desc);
             },
-            deleteProperty: function() {
-                return false;
+            // [FIX ctor-statics-could-not-be-deleted] A flat false made `delete Date.now`
+            // answer false and keep the property (and throw in strict code), where every
+            // static of a native constructor is configurable. Forwarded like
+            // defineProperty above; a key the donor mirrors as non-configurable
+            // (prototype) is non-configurable on ctor too, so the answer stays false there
+            // and the invariant holds.
+            deleteProperty: function(_t, prop) {
+                try { return Reflect.deleteProperty(ctor, prop); } catch (eD) { return false; }
             }
         });
+        try { _nativeNs.set(proxy, ns); } catch (eNs) {}
+        // [FIX instances-did-not-know-their-constructor] X.prototype is the native's
+        // object, and its `constructor` still named the native, so
+        //   Intl.NumberFormat.prototype.constructor === Intl.NumberFormat   → false
+        //   new Intl.DateTimeFormat().constructor === Intl.DateTimeFormat    → false
+        //   new MutationObserver(f).constructor === MutationObserver          → false
+        // — true in every real browser, and a one-line check. Date alone had the link,
+        // set by hand in mw-timezone-screen.js. Relinked here, keeping the attributes,
+        // when it still points at the constructor being replaced (or a previous mask of
+        // it, which is what `orig` is when a second module wraps the same constructor).
+        if (typeof orig === 'function') {
+            try {
+                var _cp = ctor.prototype;
+                var _cd = _cp ? Object.getOwnPropertyDescriptor(_cp, 'constructor') : null;
+                if (_cd && ('value' in _cd) && _cd.configurable && (_cd.value === orig || _cd.value === ctor)) {
+                    _cd.value = proxy;
+                    Object.defineProperty(_cp, 'constructor', _cd);
+                }
+            } catch (eCb) {}
+        }
         return proxy;
     }
     // [ANTI-CREEP] Не патчим Function.prototype.toString глобально — это даёт каскад
@@ -1255,20 +1354,32 @@
         // (см. [FIX shared-native-donor-proto-detect] выше).
         var fakeToString = new Proxy(_nativeToString, {
             apply: function(_t, thisArg, args) {
-                if (thisArg === proxy || (thisArg && _nativeFns.has(thisArg))) return ns;
+                if (thisArg === proxy) return ns;
+                var other = thisArg ? _nativeNs.get(thisArg) : undefined;
+                if (other !== undefined) return other;
                 return _nativeToString.call(thisArg);
             },
             get: function(_t, prop) {
                 if (prop === 'name') return 'toString';
                 if (prop === 'length') return 0;
-                if (prop === 'toString') {
-                    return function toString() { return 'function toString() { [native code] }'; };
-                }
+                // [FIX tostring-of-tostring-leaked-source] A fresh plain function here
+                // printed OUR SOURCE one level further down, and was a new object on every
+                // read:
+                //   fn.toString.toString.toString()
+                //   → "function toString() { return 'function toString() …'; }"
+                //   fn.toString.toString === fn.toString   → false
+                // Natively fn.toString IS Function.prototype.toString, whose own toString
+                // is itself — so is this one, and its apply trap already answers for itself
+                // (it is registered in _nativeNs below).
+                if (prop === 'toString') return fakeToString;
                 if (prop === 'arguments' || prop === 'caller') _throwCallerArgs();
                 return Reflect.get(_t, prop);
             }
         });
-        try { _nativeFns.add(fakeToString); } catch (eF) {}
+        try {
+            _nativeFns.add(fakeToString);
+            _nativeNs.set(fakeToString, 'function toString() { [native code] }');
+        } catch (eF) {}
         proxy = new Proxy(_freshTarget(name), {
             apply: function(_t, thisArg, args) {
                 // see [FIX extension-id-leaked-through-error-stacks] at _stripOwnFrames
@@ -1451,6 +1562,7 @@
             }
         });
         _nativeFns.add(proxy);
+        try { _nativeNs.set(proxy, ns); } catch (eNs) {}
         return proxy;
     }
 

@@ -1043,8 +1043,11 @@
             } catch (e) {}
             // [FIX ctor-toString-own-property] window.Date теперь _mnCtor-Proxy —
             // toString приходит из get-trap, не own-property (см. определение _mnCtor выше).
-            window.Date = _mnCtor(_RealDateCtor, 'Date', OrigDate.length);
-            window.Date.prototype = OrigDateProto;
+            // [FIX ctor-statics-were-enumerable-and-prototype-writable] The native goes in as
+            // the fourth argument, so UTC/now/parse land in its order and with its attributes,
+            // and `prototype` becomes read-only — which is also why it is no longer assigned
+            // through the proxy here: in strict mode that assignment now throws, as natively.
+            window.Date = _mnCtor(_RealDateCtor, 'Date', OrigDate.length, OrigDate);
             // [FIX date-prototype-constructor-pointed-at-the-original] `Date.prototype
             // .constructor === Date` is true in every real browser. It was false here from
             // the moment window.Date became a Proxy: the prototype kept pointing at the
@@ -1195,8 +1198,7 @@
             // defineProperty на toString — construct-ловушка сохраняет new.target,
             // так что Proxy здесь больше не ломает конструирование (старое опасение
             // в комментарии выше было верным для наивного Proxy, но не для _mnCtor).
-            Intl.DateTimeFormat = _mnCtor(_RealDTFCtor, 'DateTimeFormat', OrigDTF.length);
-            Intl.DateTimeFormat.prototype = OrigDTF.prototype;
+            Intl.DateTimeFormat = _mnCtor(_RealDTFCtor, 'DateTimeFormat', OrigDTF.length, OrigDTF);
             // timeZone always forced. Locale forced only for default/our instances
             // (explicit new Intl.DateTimeFormat('de') keeps de — CreepJS check).
             Intl.DateTimeFormat.prototype.resolvedOptions = _mn(function resolvedOptions() {
@@ -1314,8 +1316,7 @@
                 // [FIX supportedLocalesOf-vanished] see the note at DateTimeFormat above
                 if (OrigNF.supportedLocalesOf) _RealNFCtor.supportedLocalesOf = OrigNF.supportedLocalesOf;
                 // [FIX ctor-toString-own-property] _mnCtor вместо голой функции + прямого toString.
-                Intl.NumberFormat = _mnCtor(_RealNFCtor, 'NumberFormat', OrigNF.length);
-                Intl.NumberFormat.prototype = OrigNF.prototype;
+                Intl.NumberFormat = _mnCtor(_RealNFCtor, 'NumberFormat', OrigNF.length, OrigNF);
                 Intl.NumberFormat.prototype.resolvedOptions = _intlRO(_roNF);
             } catch(e) {}
             try {
@@ -1328,8 +1329,7 @@
                 // [FIX supportedLocalesOf-vanished] see the note at DateTimeFormat above
                 if (OrigCL.supportedLocalesOf) _RealCLCtor.supportedLocalesOf = OrigCL.supportedLocalesOf;
                 // [FIX ctor-toString-own-property] _mnCtor вместо голой функции + прямого toString.
-                Intl.Collator = _mnCtor(_RealCLCtor, 'Collator', OrigCL.length);
-                Intl.Collator.prototype = OrigCL.prototype;
+                Intl.Collator = _mnCtor(_RealCLCtor, 'Collator', OrigCL.length, OrigCL);
                 Intl.Collator.prototype.resolvedOptions = _intlRO(_roCL);
             } catch(e) {}
             // [FIX localecompare-sorted-by-the-host] Intl.Collator above carries the claim;
@@ -1394,7 +1394,12 @@
             } catch (eTl) {}
             try {
                 var OrigPR = Intl.PluralRules, _roPR = Intl.PluralRules.prototype.resolvedOptions;
+                // [FIX intl-ignored-new] Only Collator, DateTimeFormat and NumberFormat may
+                // be called without `new`; every later service throws "Constructor Intl.X
+                // requires 'new'". These wrappers built an instance instead. The native
+                // call reproduces the engine's own error (the mask strips our frames).
                 var _RealPRCtor = function PluralRules(loc, opts) {
+                    if (!new.target) return OrigPR.apply(this, arguments);
                     var a = _intlLoc(loc);
                     return _intlTag(Reflect.construct(OrigPR, [a.arg, opts], new.target || OrigPR), a.ours);
                 };
@@ -1402,13 +1407,13 @@
                 // [FIX supportedLocalesOf-vanished] see the note at DateTimeFormat above
                 if (OrigPR.supportedLocalesOf) _RealPRCtor.supportedLocalesOf = OrigPR.supportedLocalesOf;
                 // [FIX ctor-toString-own-property] _mnCtor вместо голой функции + прямого toString.
-                Intl.PluralRules = _mnCtor(_RealPRCtor, 'PluralRules', OrigPR.length);
-                Intl.PluralRules.prototype = OrigPR.prototype;
+                Intl.PluralRules = _mnCtor(_RealPRCtor, 'PluralRules', OrigPR.length, OrigPR);
                 Intl.PluralRules.prototype.resolvedOptions = _intlRO(_roPR);
             } catch(e) {}
             try {
                 var OrigRTF = Intl.RelativeTimeFormat, _roRTF = Intl.RelativeTimeFormat.prototype.resolvedOptions;
                 var _RealRTFCtor = function RelativeTimeFormat(loc, opts) {
+                    if (!new.target) return OrigRTF.apply(this, arguments);
                     var a = _intlLoc(loc);
                     return _intlTag(Reflect.construct(OrigRTF, [a.arg, opts], new.target || OrigRTF), a.ours);
                 };
@@ -1416,8 +1421,7 @@
                 // [FIX supportedLocalesOf-vanished] see the note at DateTimeFormat above
                 if (OrigRTF.supportedLocalesOf) _RealRTFCtor.supportedLocalesOf = OrigRTF.supportedLocalesOf;
                 // [FIX ctor-toString-own-property] _mnCtor вместо голой функции + прямого toString.
-                Intl.RelativeTimeFormat = _mnCtor(_RealRTFCtor, 'RelativeTimeFormat', OrigRTF.length);
-                Intl.RelativeTimeFormat.prototype = OrigRTF.prototype;
+                Intl.RelativeTimeFormat = _mnCtor(_RealRTFCtor, 'RelativeTimeFormat', OrigRTF.length, OrigRTF);
                 Intl.RelativeTimeFormat.prototype.resolvedOptions = _intlRO(_roRTF);
             } catch(e) {}
             // [FIX intl-displaynames-listformat-unwrapped] The five constructors above
@@ -1446,13 +1450,13 @@
                 var OrigDN = Intl.DisplayNames, _roDN = OrigDN && OrigDN.prototype.resolvedOptions;
                 if (OrigDN) {
                     var _RealDNCtor = function DisplayNames(loc, opts) {
+                        if (!new.target) return OrigDN.apply(this, arguments);
                         var a = _intlLoc(loc);
                         return _intlTag(Reflect.construct(OrigDN, [a.arg, opts], new.target || OrigDN), a.ours);
                     };
                     _RealDNCtor.prototype = OrigDN.prototype;
                     if (OrigDN.supportedLocalesOf) _RealDNCtor.supportedLocalesOf = OrigDN.supportedLocalesOf;
-                    Intl.DisplayNames = _mnCtor(_RealDNCtor, 'DisplayNames', OrigDN.length);
-                    Intl.DisplayNames.prototype = OrigDN.prototype;
+                    Intl.DisplayNames = _mnCtor(_RealDNCtor, 'DisplayNames', OrigDN.length, OrigDN);
                     Intl.DisplayNames.prototype.resolvedOptions = _intlRO(_roDN);
                 }
             } catch(e) {}
@@ -1460,13 +1464,13 @@
                 var OrigLF = Intl.ListFormat, _roLF = OrigLF && OrigLF.prototype.resolvedOptions;
                 if (OrigLF) {
                     var _RealLFCtor = function ListFormat(loc, opts) {
+                        if (!new.target) return OrigLF.apply(this, arguments);
                         var a = _intlLoc(loc);
                         return _intlTag(Reflect.construct(OrigLF, [a.arg, opts], new.target || OrigLF), a.ours);
                     };
                     _RealLFCtor.prototype = OrigLF.prototype;
                     if (OrigLF.supportedLocalesOf) _RealLFCtor.supportedLocalesOf = OrigLF.supportedLocalesOf;
-                    Intl.ListFormat = _mnCtor(_RealLFCtor, 'ListFormat', OrigLF.length);
-                    Intl.ListFormat.prototype = OrigLF.prototype;
+                    Intl.ListFormat = _mnCtor(_RealLFCtor, 'ListFormat', OrigLF.length, OrigLF);
                     Intl.ListFormat.prototype.resolvedOptions = _intlRO(_roLF);
                 }
             } catch(e) {}
@@ -1528,6 +1532,7 @@
                     // one would mask as "function () { [native code] }".
                     var holder = {
                         [nm]: function (loc, opts) {
+                            if (!new.target) return Orig.apply(this, arguments);
                             var a = _intlLoc(loc);
                             return _intlTag(Reflect.construct(Orig, [a.arg, opts], new.target || Orig), a.ours);
                         }
@@ -1535,8 +1540,7 @@
                     var Ctor = holder[nm];
                     Ctor.prototype = Orig.prototype;
                     if (Orig.supportedLocalesOf) Ctor.supportedLocalesOf = Orig.supportedLocalesOf;
-                    Intl[nm] = _mnCtor(Ctor, nm, Orig.length);
-                    Intl[nm].prototype = Orig.prototype;
+                    Intl[nm] = _mnCtor(Ctor, nm, Orig.length, Orig);
                     Intl[nm].prototype.resolvedOptions = _intlRO(_roX);
                 } catch (eSg) {}
             });

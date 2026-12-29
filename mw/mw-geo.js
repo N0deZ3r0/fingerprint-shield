@@ -188,7 +188,6 @@
                 timestamp: Date.now()
             };
         }
-        var _clear = navigator.geolocation.clearWatch.bind(navigator.geolocation);
         var _watchTimers = Object.create(null);
         var _wid = 1;
 
@@ -242,6 +241,31 @@
         // [] vs ours [getCurrentPosition, watchPosition, clearWatch]. Geolocation.prototype
         // is where the real ones live.
         var _geoProto = Object.getPrototypeOf(navigator.geolocation);
+        // [FIX geolocation-answered-any-receiver] The three replacements took any receiver
+        // and any arguments. Measured against clean Chromium 151:
+        //
+        //   Geolocation.prototype.getCurrentPosition.call({}, f)   clean TypeError "Illegal
+        //                                                          invocation"; ours fired f
+        //   Geolocation.prototype.watchPosition.call({}, f)        clean TypeError; ours 1
+        //   navigator.geolocation.getCurrentPosition()             clean TypeError "1 argument
+        //                                                          required"; ours silence
+        //   navigator.geolocation.clearWatch()                     clean TypeError; ours none
+        //
+        // A refused call is handed to the NATIVE with the same receiver and arguments: the
+        // bindings check both before the implementation runs, so the native throws its own
+        // error and no location request is made. The receiver is tested with clearWatch(0),
+        // the one Geolocation call with no effect: watch ids start at 1.
+        var _natGetU = _geoProto.getCurrentPosition;
+        var _natWatchU = _geoProto.watchPosition;
+        var _natClearU = _geoProto.clearWatch;
+        function _geoRefused(self, args) {
+            try { _natClearU.call(self, 0); } catch (eB) { return true; }
+            if (args.length < 1 || typeof args[0] !== 'function') return true;
+            if (args.length > 1 && args[1] != null && typeof args[1] !== 'function') return true;
+            if (args.length > 2 && args[2] != null && typeof args[2] !== 'object' &&
+                typeof args[2] !== 'function') return true;
+            return false;
+        }
         function _geoDef(name, fn) {
             try {
                 Object.defineProperty(_geoProto, name, {
@@ -250,6 +274,7 @@
             } catch (e) {}
         }
         _geoDef('getCurrentPosition', _mnRef(function getCurrentPosition(success, error = undefined, options = undefined) {
+            if (_geoRefused(this, arguments)) return _natGetU.apply(this, arguments);
             _permThen(function (state) {
                 if (state === 'denied') {
                     try {
@@ -285,6 +310,7 @@
         // the return value the way it does above — it gates the callbacks instead. A watch
         // cleared before the read resolves must never fire, hence the _watchTimers check.
         _geoDef('watchPosition', _mnRef(function watchPosition(success, error = undefined, options = undefined) {
+            if (_geoRefused(this, arguments)) return _natWatchU.apply(this, arguments);
             var id = _wid++;
             _watchTimers[id] = 0;
             _permThen(function (state) {
@@ -314,11 +340,13 @@
         // holds the placeholder 0, and `if (_watchTimers[id])` would skip it — leaving the
         // pending callback free to start an interval for a watch the page had cleared.
         _geoDef('clearWatch', _mnRef(function clearWatch(id) {
+            // The native first: it refuses a wrong receiver or a missing id before anything
+            // of ours is touched, and otherwise clears whatever native watch has that id.
+            _natClearU.apply(this, arguments);
             if (Object.prototype.hasOwnProperty.call(_watchTimers, id)) {
                 try { if (_watchTimers[id]) clearInterval(_watchTimers[id]); } catch (e) {}
                 delete _watchTimers[id];
             }
-            try { _clear(id); } catch (e) {}
         }));
     } catch (e) {}
 })();

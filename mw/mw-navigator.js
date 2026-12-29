@@ -303,12 +303,94 @@
             // whole point of deciding inside the call. The ~2s native latency also swallows
             // the one extra microtask the transform costs, so the derived promise is not a
             // timing tell here the way it would be on a cheap call.
+            //
+            // [FIX bluetooth-violation-named-our-file] Reported from twitch.tv, on every page:
+            //
+            //   Permissions policy violation: bluetooth is not allowed in this document.
+            //     mw-bundle.js:5552 (getAvailability)
+            //
+            // getAvailability is one of the calls Chromium checks against the document's
+            // Permissions-Policy WITH REPORTING: where `bluetooth` is not allowed it resolves
+            // false and writes that record to the console, from the JS stack of whoever made
+            // the call. The wrapper below makes the call — the native goes FIRST so that the
+            // receiver rule and the answer stay the platform's — so in such a document the top
+            // frame of the record is this file, where a clean browser names the page's own
+            // script. The page's call is the page's business; the frame was ours. The common
+            // shape is not a header on the top document: it is a cross-origin iframe embedded
+            // without allow="bluetooth" (the feature's default allowlist is 'self') — every
+            // player, chat and ad frame on a site like that one.
+            //
+            // In such a document there is also nothing to claim. The native resolves false
+            // whatever the machine has, which is already what a no-adapter profile says, and a
+            // profile WITH an adapter never turns a native false into true. So the wrapper is
+            // not installed there at all, the way [FIX geolocation-ignored-permissions-policy]
+            // keeps mw/mw-geo.js out of a document that is not allowed geolocation: the page
+            // reaches the native directly, the record names the page's own frame, and every
+            // answer, rejection, descriptor and toString is the browser's own.
+            //
+            // Asked only of a policy that KNOWS the feature. allowsFeature() answers false for
+            // a name the engine does not recognise, and an engine with no `bluetooth` policy
+            // feature reports no violation either — reading that false as "blocked" would drop
+            // the claim from every document of such a build for nothing. Unlike the profile
+            // (the first defect above), the policy is fixed for the document's whole life, so
+            // deciding it at install is not a first-load split. allowsFeature() and features()
+            // are queries and report nothing themselves.
+            function _btPolicyAllows(doc) {
+                try {
+                    doc = doc || document;
+                    var fp = doc.featurePolicy || doc.permissionsPolicy;
+                    if (!fp || typeof fp.allowsFeature !== 'function' ||
+                        typeof fp.features !== 'function') return true;
+                    if (Array.prototype.indexOf.call(fp.features(), 'bluetooth') === -1) return true;
+                    return !!fp.allowsFeature('bluetooth');
+                } catch (eFp) { return true; }
+            }
+            // [FIX bluetooth-violation-through-a-foreign-receiver] The rule above decides per
+            // document, but the wrapper is a function a page can call with ANOTHER document's
+            // Bluetooth object:
+            //     Bluetooth.prototype.getAvailability.call(frames[0].navigator.bluetooth)
+            // from a top document that allows the feature into a same-origin frame that does
+            // not (allow="bluetooth 'none'"), or the frame's script calling parent's method on
+            // its own navigator.bluetooth. Chromium checks the policy of the RECEIVER's
+            // document, so the record lands there — and the frame on top of the stack is this
+            // wrapper again, the very line the report from twitch.tv named.
+            //
+            // So a receiver that is not this realm's own navigator.bluetooth is looked up
+            // among the frames this page can reach. Found in a document that refuses the
+            // feature, the answer is what the native gives there — a promise for false — and
+            // the native is not called from here at all. Found in one that allows it, or not
+            // found (a detached frame, a forged receiver, a cross-origin one this realm cannot
+            // see), the native decides as before: the brand check and its TypeError stay the
+            // platform's. Walked only on this path, which no ordinary page takes.
+            var _btResolve = Promise.resolve.bind(Promise);
+            function _btForeignAllows(bt) {
+                var budget = 256;
+                function visit(w) {
+                    if (--budget < 0) return null;
+                    try {
+                        if (w.navigator.bluetooth === bt) return _btPolicyAllows(w.document);
+                    } catch (eX) {}
+                    var n = 0;
+                    try { n = w.frames.length; } catch (eL) { return null; }
+                    for (var i = 0; i < n; i++) {
+                        var r = null;
+                        try { r = visit(w.frames[i]); } catch (eV) {}
+                        if (r !== null) return r;
+                    }
+                    return null;
+                }
+                var root = window;
+                try { root = window.top || window; } catch (eT) {}
+                return visit(root);
+            }
             try {
                 var _bt = nav.bluetooth;
                 var _btProto = _bt ? Object.getPrototypeOf(_bt) : null;
                 var _oga = _btProto ? _btProto.getAvailability : null;
-                if (typeof _oga === 'function') {
+                if (typeof _oga === 'function' && _btPolicyAllows()) {
                     _btProto.getAvailability = _mn(function getAvailability() {
+                        if (this !== _bt && this !== null && typeof this === 'object' &&
+                            _btForeignAllows(this) === false) return _btResolve(false);
                         var r = _oga.apply(this, arguments);
                         var noAdapter = false;
                         try {
@@ -1278,7 +1360,7 @@
                                         // frame's Intl with one property access — and CreepJS
                                         // compares against a fresh iframe realm by design, so the
                                         // one realm we hand it was the unmasked one.
-                                        var _fCtor = _mnCtor ? _mnCtor(Ctor, 'DateTimeFormat', OrigDTF.length) : Ctor;
+                                        var _fCtor = _mnCtor ? _mnCtor(Ctor, 'DateTimeFormat', OrigDTF.length, OrigDTF) : Ctor;
                                         IntlObj.DateTimeFormat = _fCtor;
                                         _ghevPatched.add(_fCtor);
                                         _ghevPatched.add(Ctor);
@@ -1512,45 +1594,19 @@
                         try {
                             var ss = win.speechSynthesis;
                             if (ss && typeof ss.getVoices === 'function') {
-                                var voices = _pv('speechVoices', null);
-                                if (Array.isArray(voices) && voices.length && !_ghevPatched.has(ss)) {
-                                    // [FIX frame-getvoices-unmasked] This one went in bare while every
-                                    // other replacement in this block had already been routed through
-                                    // _mn, so in any patched frame
-                                    // String(speechSynthesis.getVoices) handed back our source and
-                                    // Object.getOwnPropertyNames on it listed arguments/caller/
-                                    // prototype instead of the native {length,name}. profile
-                                    // .speechVoices is populated by background.buildProfile for every
-                                    // locale, so this path is live on ordinary pages, not a dead
-                                    // branch. Same masking as the frame Intl/Date wrappers above.
-                                    var fake = _mn(function getVoices() {
-                                        return voices.map(function (v) {
-                                            return {
-                                                name: v.name,
-                                                lang: v.lang,
-                                                voiceURI: v.name,
-                                                localService: v.localService !== false,
-                                                default: !!v.default
-                                            };
-                                        });
-                                    });
-                                    // [FIX speechsynthesis-getvoices-was-an-own-property] On
-                                    // the frame's PROTOTYPE, not on its speechSynthesis
-                                    // instance. Defining it on the instance gave that object
-                                    // an own property no real one has —
-                                    // Object.getOwnPropertyNames(speechSynthesis) is [] in a
-                                    // clean browser — which is the same shape-vs-value
-                                    // mistake as [FIX instance-own-property-lies]. There is
-                                    // exactly one instance per realm, so the prototype
-                                    // answers every call the instance patch did.
-                                    try {
-                                        var ssProtoF = win.SpeechSynthesis && win.SpeechSynthesis.prototype;
-                                        var ssTarget = ssProtoF || ss;
-                                        Object.defineProperty(ssTarget, 'getVoices', {
-                                            value: fake, configurable: true, writable: true
-                                        });
-                                        _ghevPatched.add(ss);
-                                    } catch (eV) {}
+                                // [FIX fake-voices-broke-speech] The frame gets the same voices
+                                // the top window builds, through the same installer
+                                // (mw/mw-canvas-audio.js, MW.installVoices): prototype-backed
+                                // voices an utterance accepts. What stood here returned PLAIN
+                                // objects — not voices at all, so `u.voice = v` threw in the
+                                // frame — and only when the profile carried a voice list, so a
+                                // profile without one left the frame on the host's voices while
+                                // the top window reported the defaults. The two masking notes
+                                // that stood here, [FIX frame-getvoices-unmasked] and
+                                // [FIX speechsynthesis-getvoices-was-an-own-property], hold for
+                                // the installer: _mn masking, on the prototype.
+                                if (!_ghevPatched.has(ss) && MW && typeof MW.installVoices === 'function') {
+                                    try { if (MW.installVoices(win)) _ghevPatched.add(ss); } catch (eV) {}
                                 }
                             }
                         } catch (eSs) {}
@@ -2040,7 +2096,13 @@
             };
             var _natGLM = navigator.keyboard.getLayoutMap;
             var _fakeGLM = _mn(function getLayoutMap() {
-                return _natGLM.call(navigator.keyboard).then(function (m) {
+                // [FIX layoutmap-answered-any-receiver] `this`, not navigator.keyboard.
+                // Measured against clean Chromium 151:
+                //   Keyboard.prototype.getLayoutMap.call({})
+                //     clean  rejects: TypeError "…'getLayoutMap' on 'Keyboard': Illegal
+                //            invocation"         ours  resolved a KeyboardLayoutMap
+                // The native's rejection passes through `.then(onFulfilled)` untouched.
+                return _natGLM.apply(this, arguments).then(function (m) {
                     // Already a US layout? Hand the native object straight back. Replacing a
                     // correct map with an equal one can only lose — the object's own class
                     // included.
@@ -2078,7 +2140,7 @@
     //     Object.getOwnPropertyNames(adapter.info)
     //       clean -> []    ours -> ["vendor","architecture","device","description",…]
     //     JSON.stringify(adapter.info)
-    //       clean -> "{}"  ours -> {"vendor":"intel","architecture":"xe-lpg",…}
+    //       clean -> "{}"  ours -> {"vendor":"intel","architecture":"gen-12lp",…}
     // One JSON.stringify separated a patched browser from a clean one, and the window and
     // the worker disagreed on the SHAPE of the object as well, since the worker was never
     // patched at all. This is the same class as the PermissionStatus and TextMetrics fixes
@@ -2115,7 +2177,7 @@
                         } else if (wv.indexOf('amd') !== -1 || wv.indexOf('ati') !== -1) {
                             v = 'amd'; a = a || '';
                         } else {
-                            v = 'intel'; a = a || 'xe-lpg';
+                            v = 'intel'; a = a || 'gen-12lp';
                         }
                     }
                     return {
@@ -2125,7 +2187,7 @@
                         description: p.webgpuDescription != null ? p.webgpuDescription : ''
                     };
                 } catch (e) {
-                    return { vendor: 'intel', architecture: 'xe-lpg', device: '', description: '' };
+                    return { vendor: 'intel', architecture: 'gen-12lp', device: '', description: '' };
                 }
             }
             // Read at call time, not snapshotted: background.js can inject the profile
@@ -2140,8 +2202,17 @@
                         // accessor's own .name is.
                         // [FIX host-mode] The adapter's own answer when the machine is the
                         // host — same read-time branch as _def and _wgParam.
+                        // [FIX gpuadapterinfo-answered-any-receiver] The native getter is
+                        // called FIRST, for its brand check, and its value is only replaced
+                        // after. Measured against clean Chromium 151:
+                        //   Object.getOwnPropertyDescriptor(GPUAdapterInfo.prototype,
+                        //     'vendor').get.call({})
+                        //     clean  TypeError: Illegal invocation      ours  "intel"
+                        // for all five fields. Same rule as getAvailability's receiver in
+                        // this file: the refusal stays the platform's.
                         get: _mn(({ [key]: function () {
-                            if (_hostHwNow()) return nat.call(this);
+                            var v = nat.call(this);
+                            if (_hostHwNow()) return v;
                             return read(this);
                         } })[key], true),
                         set: undefined,

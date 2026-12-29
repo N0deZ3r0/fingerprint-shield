@@ -1497,7 +1497,7 @@
         webglVendor: 'Google Inc. (Intel)',
         webglRenderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)',
         webgpuVendor: 'intel',
-        webgpuArchitecture: 'xe-lpg',
+        webgpuArchitecture: 'gen-12lp',   // Iris Xe 0x9A49 is Dawn's "Gen 12 LP" — see GPU_DATA.intel_iris
         webgpuDevice: '',
         webgpuDescription: '',
         timezone: 'America/New_York',
@@ -1587,6 +1587,18 @@
     var _nativeFns = new WeakSet();
 
 
+
+
+
+
+
+
+
+
+
+    var _nativeNs = new WeakMap();
+
+
     var _TRUE_FN_TOSTRING = Function.prototype.toString;
 
 
@@ -1657,14 +1669,63 @@
 
 
 
-    var _CTOR_SHAPE_DONOR = function() {}; // безобидный, простой донор формы (НЕ Object — см. фикс выше)
 
 
 
 
 
 
-    function _mnCtor(ctor, displayName, nativeLen) {
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    function _ctorShapeFrom(ctor, orig, donor) {
+        var keys;
+        try { keys = Reflect.ownKeys(orig); } catch (eK) { return; }
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            if (k === 'length' || k === 'name' || k === 'prototype') continue;
+            try {
+                var nd = Reflect.getOwnPropertyDescriptor(orig, k);
+                if (!nd) continue;
+
+
+                var mine = Reflect.getOwnPropertyDescriptor(ctor, k);
+                if (mine && 'value' in mine && 'value' in nd) nd.value = mine.value;
+                if (mine) delete ctor[k];
+                Reflect.defineProperty(ctor, k, nd);
+
+                if (nd.configurable === false) Reflect.defineProperty(donor, k, nd);
+            } catch (eS) {}
+        }
+        try {
+            var pd = Reflect.getOwnPropertyDescriptor(orig, 'prototype');
+            if (pd && 'value' in pd && pd.writable === false) {
+                var pv = ctor.prototype;
+                Reflect.defineProperty(ctor, 'prototype', { value: pv, writable: false });
+                Reflect.defineProperty(donor, 'prototype', { value: pv, writable: false });
+            }
+        } catch (eP) {}
+    }
+    function _mnCtor(ctor, displayName, nativeLen, orig) {
         var name = displayName || ctor.name || '';
         var len = (typeof nativeLen === 'number') ? nativeLen : ctor.length;
         var ns = 'function ' + name + '() { [native code] }';
@@ -1678,8 +1739,20 @@
 
 
 
-        var fakeToString = _mn(({ toString: function toString() { return ns; } }).toString);
-        var proxy = new Proxy(_CTOR_SHAPE_DONOR, {
+
+
+        var proxy;
+
+
+
+
+
+
+
+        var fakeToString = _mn(function toString() {}).toString;
+        var donor = function () {};
+        if (typeof orig === 'function') _ctorShapeFrom(ctor, orig, donor);
+        proxy = new Proxy(donor, {
             construct: function(_t, args, newTarget) {
 
 
@@ -1723,10 +1796,36 @@
             defineProperty: function(_t, prop, desc) {
                 return Reflect.defineProperty(ctor, prop, desc);
             },
-            deleteProperty: function() {
-                return false;
+
+
+
+
+
+
+            deleteProperty: function(_t, prop) {
+                try { return Reflect.deleteProperty(ctor, prop); } catch (eD) { return false; }
             }
         });
+        try { _nativeNs.set(proxy, ns); } catch (eNs) {}
+
+
+
+
+
+
+
+
+
+        if (typeof orig === 'function') {
+            try {
+                var _cp = ctor.prototype;
+                var _cd = _cp ? Object.getOwnPropertyDescriptor(_cp, 'constructor') : null;
+                if (_cd && ('value' in _cd) && _cd.configurable && (_cd.value === orig || _cd.value === ctor)) {
+                    _cd.value = proxy;
+                    Object.defineProperty(_cp, 'constructor', _cd);
+                }
+            } catch (eCb) {}
+        }
         return proxy;
     }
 
@@ -1909,20 +2008,32 @@
 
         var fakeToString = new Proxy(_nativeToString, {
             apply: function(_t, thisArg, args) {
-                if (thisArg === proxy || (thisArg && _nativeFns.has(thisArg))) return ns;
+                if (thisArg === proxy) return ns;
+                var other = thisArg ? _nativeNs.get(thisArg) : undefined;
+                if (other !== undefined) return other;
                 return _nativeToString.call(thisArg);
             },
             get: function(_t, prop) {
                 if (prop === 'name') return 'toString';
                 if (prop === 'length') return 0;
-                if (prop === 'toString') {
-                    return function toString() { return 'function toString() { [native code] }'; };
-                }
+
+
+
+
+
+
+
+
+
+                if (prop === 'toString') return fakeToString;
                 if (prop === 'arguments' || prop === 'caller') _throwCallerArgs();
                 return Reflect.get(_t, prop);
             }
         });
-        try { _nativeFns.add(fakeToString); } catch (eF) {}
+        try {
+            _nativeFns.add(fakeToString);
+            _nativeNs.set(fakeToString, 'function toString() { [native code] }');
+        } catch (eF) {}
         proxy = new Proxy(_freshTarget(name), {
             apply: function(_t, thisArg, args) {
 
@@ -2105,6 +2216,7 @@
             }
         });
         _nativeFns.add(proxy);
+        try { _nativeNs.set(proxy, ns); } catch (eNs) {}
         return proxy;
     }
 
@@ -4002,8 +4114,11 @@
             } catch (e) {}
 
 
-            window.Date = _mnCtor(_RealDateCtor, 'Date', OrigDate.length);
-            window.Date.prototype = OrigDateProto;
+
+
+
+
+            window.Date = _mnCtor(_RealDateCtor, 'Date', OrigDate.length, OrigDate);
 
 
 
@@ -4154,8 +4269,7 @@
 
 
 
-            Intl.DateTimeFormat = _mnCtor(_RealDTFCtor, 'DateTimeFormat', OrigDTF.length);
-            Intl.DateTimeFormat.prototype = OrigDTF.prototype;
+            Intl.DateTimeFormat = _mnCtor(_RealDTFCtor, 'DateTimeFormat', OrigDTF.length, OrigDTF);
 
 
             Intl.DateTimeFormat.prototype.resolvedOptions = _mn(function resolvedOptions() {
@@ -4273,8 +4387,7 @@
 
                 if (OrigNF.supportedLocalesOf) _RealNFCtor.supportedLocalesOf = OrigNF.supportedLocalesOf;
 
-                Intl.NumberFormat = _mnCtor(_RealNFCtor, 'NumberFormat', OrigNF.length);
-                Intl.NumberFormat.prototype = OrigNF.prototype;
+                Intl.NumberFormat = _mnCtor(_RealNFCtor, 'NumberFormat', OrigNF.length, OrigNF);
                 Intl.NumberFormat.prototype.resolvedOptions = _intlRO(_roNF);
             } catch(e) {}
             try {
@@ -4287,8 +4400,7 @@
 
                 if (OrigCL.supportedLocalesOf) _RealCLCtor.supportedLocalesOf = OrigCL.supportedLocalesOf;
 
-                Intl.Collator = _mnCtor(_RealCLCtor, 'Collator', OrigCL.length);
-                Intl.Collator.prototype = OrigCL.prototype;
+                Intl.Collator = _mnCtor(_RealCLCtor, 'Collator', OrigCL.length, OrigCL);
                 Intl.Collator.prototype.resolvedOptions = _intlRO(_roCL);
             } catch(e) {}
 
@@ -4353,7 +4465,12 @@
             } catch (eTl) {}
             try {
                 var OrigPR = Intl.PluralRules, _roPR = Intl.PluralRules.prototype.resolvedOptions;
+
+
+
+
                 var _RealPRCtor = function PluralRules(loc, opts) {
+                    if (!new.target) return OrigPR.apply(this, arguments);
                     var a = _intlLoc(loc);
                     return _intlTag(Reflect.construct(OrigPR, [a.arg, opts], new.target || OrigPR), a.ours);
                 };
@@ -4361,13 +4478,13 @@
 
                 if (OrigPR.supportedLocalesOf) _RealPRCtor.supportedLocalesOf = OrigPR.supportedLocalesOf;
 
-                Intl.PluralRules = _mnCtor(_RealPRCtor, 'PluralRules', OrigPR.length);
-                Intl.PluralRules.prototype = OrigPR.prototype;
+                Intl.PluralRules = _mnCtor(_RealPRCtor, 'PluralRules', OrigPR.length, OrigPR);
                 Intl.PluralRules.prototype.resolvedOptions = _intlRO(_roPR);
             } catch(e) {}
             try {
                 var OrigRTF = Intl.RelativeTimeFormat, _roRTF = Intl.RelativeTimeFormat.prototype.resolvedOptions;
                 var _RealRTFCtor = function RelativeTimeFormat(loc, opts) {
+                    if (!new.target) return OrigRTF.apply(this, arguments);
                     var a = _intlLoc(loc);
                     return _intlTag(Reflect.construct(OrigRTF, [a.arg, opts], new.target || OrigRTF), a.ours);
                 };
@@ -4375,8 +4492,7 @@
 
                 if (OrigRTF.supportedLocalesOf) _RealRTFCtor.supportedLocalesOf = OrigRTF.supportedLocalesOf;
 
-                Intl.RelativeTimeFormat = _mnCtor(_RealRTFCtor, 'RelativeTimeFormat', OrigRTF.length);
-                Intl.RelativeTimeFormat.prototype = OrigRTF.prototype;
+                Intl.RelativeTimeFormat = _mnCtor(_RealRTFCtor, 'RelativeTimeFormat', OrigRTF.length, OrigRTF);
                 Intl.RelativeTimeFormat.prototype.resolvedOptions = _intlRO(_roRTF);
             } catch(e) {}
 
@@ -4405,13 +4521,13 @@
                 var OrigDN = Intl.DisplayNames, _roDN = OrigDN && OrigDN.prototype.resolvedOptions;
                 if (OrigDN) {
                     var _RealDNCtor = function DisplayNames(loc, opts) {
+                        if (!new.target) return OrigDN.apply(this, arguments);
                         var a = _intlLoc(loc);
                         return _intlTag(Reflect.construct(OrigDN, [a.arg, opts], new.target || OrigDN), a.ours);
                     };
                     _RealDNCtor.prototype = OrigDN.prototype;
                     if (OrigDN.supportedLocalesOf) _RealDNCtor.supportedLocalesOf = OrigDN.supportedLocalesOf;
-                    Intl.DisplayNames = _mnCtor(_RealDNCtor, 'DisplayNames', OrigDN.length);
-                    Intl.DisplayNames.prototype = OrigDN.prototype;
+                    Intl.DisplayNames = _mnCtor(_RealDNCtor, 'DisplayNames', OrigDN.length, OrigDN);
                     Intl.DisplayNames.prototype.resolvedOptions = _intlRO(_roDN);
                 }
             } catch(e) {}
@@ -4419,13 +4535,13 @@
                 var OrigLF = Intl.ListFormat, _roLF = OrigLF && OrigLF.prototype.resolvedOptions;
                 if (OrigLF) {
                     var _RealLFCtor = function ListFormat(loc, opts) {
+                        if (!new.target) return OrigLF.apply(this, arguments);
                         var a = _intlLoc(loc);
                         return _intlTag(Reflect.construct(OrigLF, [a.arg, opts], new.target || OrigLF), a.ours);
                     };
                     _RealLFCtor.prototype = OrigLF.prototype;
                     if (OrigLF.supportedLocalesOf) _RealLFCtor.supportedLocalesOf = OrigLF.supportedLocalesOf;
-                    Intl.ListFormat = _mnCtor(_RealLFCtor, 'ListFormat', OrigLF.length);
-                    Intl.ListFormat.prototype = OrigLF.prototype;
+                    Intl.ListFormat = _mnCtor(_RealLFCtor, 'ListFormat', OrigLF.length, OrigLF);
                     Intl.ListFormat.prototype.resolvedOptions = _intlRO(_roLF);
                 }
             } catch(e) {}
@@ -4487,6 +4603,7 @@
 
                     var holder = {
                         [nm]: function (loc, opts) {
+                            if (!new.target) return Orig.apply(this, arguments);
                             var a = _intlLoc(loc);
                             return _intlTag(Reflect.construct(Orig, [a.arg, opts], new.target || Orig), a.ours);
                         }
@@ -4494,8 +4611,7 @@
                     var Ctor = holder[nm];
                     Ctor.prototype = Orig.prototype;
                     if (Orig.supportedLocalesOf) Ctor.supportedLocalesOf = Orig.supportedLocalesOf;
-                    Intl[nm] = _mnCtor(Ctor, nm, Orig.length);
-                    Intl[nm].prototype = Orig.prototype;
+                    Intl[nm] = _mnCtor(Ctor, nm, Orig.length, Orig);
                     Intl[nm].prototype.resolvedOptions = _intlRO(_roX);
                 } catch (eSg) {}
             });
@@ -5543,12 +5659,94 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+            function _btPolicyAllows(doc) {
+                try {
+                    doc = doc || document;
+                    var fp = doc.featurePolicy || doc.permissionsPolicy;
+                    if (!fp || typeof fp.allowsFeature !== 'function' ||
+                        typeof fp.features !== 'function') return true;
+                    if (Array.prototype.indexOf.call(fp.features(), 'bluetooth') === -1) return true;
+                    return !!fp.allowsFeature('bluetooth');
+                } catch (eFp) { return true; }
+            }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+            var _btResolve = Promise.resolve.bind(Promise);
+            function _btForeignAllows(bt) {
+                var budget = 256;
+                function visit(w) {
+                    if (--budget < 0) return null;
+                    try {
+                        if (w.navigator.bluetooth === bt) return _btPolicyAllows(w.document);
+                    } catch (eX) {}
+                    var n = 0;
+                    try { n = w.frames.length; } catch (eL) { return null; }
+                    for (var i = 0; i < n; i++) {
+                        var r = null;
+                        try { r = visit(w.frames[i]); } catch (eV) {}
+                        if (r !== null) return r;
+                    }
+                    return null;
+                }
+                var root = window;
+                try { root = window.top || window; } catch (eT) {}
+                return visit(root);
+            }
             try {
                 var _bt = nav.bluetooth;
                 var _btProto = _bt ? Object.getPrototypeOf(_bt) : null;
                 var _oga = _btProto ? _btProto.getAvailability : null;
-                if (typeof _oga === 'function') {
+                if (typeof _oga === 'function' && _btPolicyAllows()) {
                     _btProto.getAvailability = _mn(function getAvailability() {
+                        if (this !== _bt && this !== null && typeof this === 'object' &&
+                            _btForeignAllows(this) === false) return _btResolve(false);
                         var r = _oga.apply(this, arguments);
                         var noAdapter = false;
                         try {
@@ -6518,7 +6716,7 @@
 
 
 
-                                        var _fCtor = _mnCtor ? _mnCtor(Ctor, 'DateTimeFormat', OrigDTF.length) : Ctor;
+                                        var _fCtor = _mnCtor ? _mnCtor(Ctor, 'DateTimeFormat', OrigDTF.length, OrigDTF) : Ctor;
                                         IntlObj.DateTimeFormat = _fCtor;
                                         _ghevPatched.add(_fCtor);
                                         _ghevPatched.add(Ctor);
@@ -6752,8 +6950,6 @@
                         try {
                             var ss = win.speechSynthesis;
                             if (ss && typeof ss.getVoices === 'function') {
-                                var voices = _pv('speechVoices', null);
-                                if (Array.isArray(voices) && voices.length && !_ghevPatched.has(ss)) {
 
 
 
@@ -6763,34 +6959,10 @@
 
 
 
-                                    var fake = _mn(function getVoices() {
-                                        return voices.map(function (v) {
-                                            return {
-                                                name: v.name,
-                                                lang: v.lang,
-                                                voiceURI: v.name,
-                                                localService: v.localService !== false,
-                                                default: !!v.default
-                                            };
-                                        });
-                                    });
 
 
-
-
-
-
-
-
-
-                                    try {
-                                        var ssProtoF = win.SpeechSynthesis && win.SpeechSynthesis.prototype;
-                                        var ssTarget = ssProtoF || ss;
-                                        Object.defineProperty(ssTarget, 'getVoices', {
-                                            value: fake, configurable: true, writable: true
-                                        });
-                                        _ghevPatched.add(ss);
-                                    } catch (eV) {}
+                                if (!_ghevPatched.has(ss) && MW && typeof MW.installVoices === 'function') {
+                                    try { if (MW.installVoices(win)) _ghevPatched.add(ss); } catch (eV) {}
                                 }
                             }
                         } catch (eSs) {}
@@ -7280,7 +7452,13 @@
             };
             var _natGLM = navigator.keyboard.getLayoutMap;
             var _fakeGLM = _mn(function getLayoutMap() {
-                return _natGLM.call(navigator.keyboard).then(function (m) {
+
+
+
+
+
+
+                return _natGLM.apply(this, arguments).then(function (m) {
 
 
 
@@ -7355,7 +7533,7 @@
                         } else if (wv.indexOf('amd') !== -1 || wv.indexOf('ati') !== -1) {
                             v = 'amd'; a = a || '';
                         } else {
-                            v = 'intel'; a = a || 'xe-lpg';
+                            v = 'intel'; a = a || 'gen-12lp';
                         }
                     }
                     return {
@@ -7365,7 +7543,7 @@
                         description: p.webgpuDescription != null ? p.webgpuDescription : ''
                     };
                 } catch (e) {
-                    return { vendor: 'intel', architecture: 'xe-lpg', device: '', description: '' };
+                    return { vendor: 'intel', architecture: 'gen-12lp', device: '', description: '' };
                 }
             }
 
@@ -7380,8 +7558,17 @@
 
 
 
+
+
+
+
+
+
+
+
                         get: _mn(({ [key]: function () {
-                            if (_hostHwNow()) return nat.call(this);
+                            var v = nat.call(this);
+                            if (_hostHwNow()) return v;
                             return read(this);
                         } })[key], true),
                         set: undefined,
@@ -7893,6 +8080,26 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+        function _snapUnpremul(v, a) {
+            var p = Math.floor((v * a * 2 + 255) / 510);
+            if (p > a) p = a;
+            var f = Math.fround, k = f(1 / 255);
+            var y = f(f(f(p * k) * f(1 / f(a * k))) * 255);
+            var fl = Math.floor(y), fr = y - fl;
+            var o = fr > 0.5 ? fl + 1 : (fr < 0.5 ? fl : ((fl & 1) ? fl + 1 : fl));
+            return o > 255 ? 255 : o;
+        }
         function _hashPixelPosition(absX, absY, seed) {
             var h = (seed ^ ((absX + 1) * 0x27D4EB2F) ^ ((absY + 1) * 0x85EBCA6B)) >>> 0;
             h = Math.imul(h ^ (h >>> 15), 0x2545F491) >>> 0;
@@ -7959,10 +8166,14 @@
                 for (var lx = 0; lx < w; lx++) {
                     var absX = offsetX + lx, absY = offsetY + ly;
                     var i = (ly * w + lx) * 4;
+                    var a = d.data[i+3];
+                    if (a === 0) continue;   // transparent: always 0,0,0 — see _snapUnpremul
                     var hh = _hashPixelPosition(absX, absY, seed);
-                    d.data[i]   = Math.max(0, Math.min(255, d.data[i]   + ((hh & 3) - 1)));
-                    d.data[i+1] = Math.max(0, Math.min(255, d.data[i+1] + ((hh >>> 4 & 3) - 1)));
-                    d.data[i+2] = Math.max(0, Math.min(255, d.data[i+2] + ((hh >>> 8 & 3) - 1)));
+                    var nr = Math.max(0, Math.min(255, d.data[i]   + ((hh & 3) - 1)));
+                    var ng = Math.max(0, Math.min(255, d.data[i+1] + ((hh >>> 4 & 3) - 1)));
+                    var nb = Math.max(0, Math.min(255, d.data[i+2] + ((hh >>> 8 & 3) - 1)));
+                    if (a < 255) { nr = _snapUnpremul(nr, a); ng = _snapUnpremul(ng, a); nb = _snapUnpremul(nb, a); }
+                    d.data[i] = nr; d.data[i+1] = ng; d.data[i+2] = nb;
                 }
             }
         }
@@ -9319,9 +9530,6 @@ if (!_STEALTH)     (function() {
     (function() {
         try {
             if (!window.speechSynthesis) return;
-            var ss = window.speechSynthesis;
-            var ssProto = Object.getPrototypeOf(ss);
-            var _voiceProto = (window.SpeechSynthesisVoice && window.SpeechSynthesisVoice.prototype) || null;
             function _voiceDefs() {
                 var fromProfile = null;
                 try {
@@ -9344,28 +9552,116 @@ if (!_STEALTH)     (function() {
                     { name: 'Microsoft Zira - English (United States)',  lang: 'en-US', local: true,  def: true  }
                 ];
             }
-            function _buildVoices() {
-                return _voiceDefs().map(function(v) {
-                    var obj = _voiceProto ? Object.create(_voiceProto) : {};
 
 
 
 
 
-                    ['name','lang','voiceURI'].forEach(function(p) {
-                        var g = ({ [p]: function() { return v[p === 'voiceURI' ? 'name' : p]; } })[p];
-                        Object.defineProperty(obj, p, {
-                            get: _mn(g, true),
-                            enumerable: true, configurable: true
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+            var _voiceData = new WeakMap();
+            var _VKEY = { name: 'name', lang: 'lang', voiceURI: 'name', localService: 'local', 'default': 'def' };
+            function _installVoices(win) {
+                var wss = win.speechSynthesis;
+                var SSV = win.SpeechSynthesisVoice, SSU = win.SpeechSynthesisUtterance;
+                if (!wss || !SSV || !SSV.prototype) return false;
+                var ssProto = Object.getPrototypeOf(wss);
+                var vProto = SSV.prototype;
+                var natGV = ssProto.getVoices;
+                Object.keys(_VKEY).forEach(function (k) {
+                    try {
+                        var d = Object.getOwnPropertyDescriptor(vProto, k);
+                        if (!d || typeof d.get !== 'function') return;
+                        var nat = d.get;
+                        Object.defineProperty(vProto, k, {
+                            get: _mn(({ [k]: function () {
+                                var v = _voiceData.get(this);
+                                if (v) return v[_VKEY[k]];
+                                return nat.call(this);
+                            } })[k], true),
+                            set: d.set, enumerable: d.enumerable, configurable: d.configurable
                         });
-                    });
-                    Object.defineProperty(obj, 'localService', { get: _mn(function localService() { return v.local; }, true), enumerable: true, configurable: true });
-                    Object.defineProperty(obj, 'default',      { get: _mn(({ 'default': function() { return v.def; } })['default'], true), enumerable: true, configurable: true });
-                    return obj;
+                    } catch (eK) {}
                 });
+                function realFor(def) {
+                    var real = [];
+                    try { real = natGV.call(wss) || []; } catch (eR) {}
+                    var i, lang = String(def.lang || '').toLowerCase(), base = lang.split('-')[0];
+                    for (i = 0; i < real.length; i++) if (real[i].name === def.name) return real[i];
+                    for (i = 0; i < real.length; i++) if (String(real[i].lang).toLowerCase() === lang) return real[i];
+                    for (i = 0; i < real.length; i++) if (String(real[i].lang).toLowerCase().split('-')[0] === base) return real[i];
+                    return null;
+                }
+                try {
+                    var ud = SSU && SSU.prototype && Object.getOwnPropertyDescriptor(SSU.prototype, 'voice');
+                    if (ud && typeof ud.get === 'function' && typeof ud.set === 'function') {
+                        var natUGet = ud.get, natUSet = ud.set, chosen = new WeakMap();
+                        Object.defineProperty(SSU.prototype, 'voice', {
+                            get: _mn(function voice() {
+                                var cur = natUGet.call(this);
+                                var c = chosen.get(this);
+                                return (c && c.real === cur) ? c.fake : cur;
+                            }, true),
+                            set: _mn(({ 'set voice': function (v) {
+                                var def = (v !== null && typeof v === 'object') ? _voiceData.get(v) : undefined;
+                                if (!def) {
+
+
+                                    natUSet.call(this, v);
+                                    chosen.delete(this);
+                                    return;
+                                }
+                                var real = realFor(def);
+                                natUSet.call(this, real);
+                                chosen.set(this, { fake: v, real: real });
+                            } })['set voice']),
+                            enumerable: ud.enumerable, configurable: ud.configurable
+                        });
+                    }
+                } catch (eU) {}
+                var cache = {};
+                var fakeGV = _mn(function getVoices() {
+
+
+
+
+
+                    if (typeof natGV === 'function') natGV.call(this);
+                    return _voiceDefs().map(function (v) {
+                        var key = v.name + '\u0000' + v.lang + '\u0000' + v.local + '\u0000' + v.def;
+                        var o = cache[key];
+                        if (!o) { o = cache[key] = Object.create(vProto); _voiceData.set(o, v); }
+                        return o;
+                    });
+                });
+                try { Object.defineProperty(ssProto, 'getVoices', { value: fakeGV, writable: true, configurable: true }); } catch(e) {}
+                return true;
             }
-            var _fakeGV = _mn(function getVoices() { return _buildVoices(); });
-            try { Object.defineProperty(ssProto, 'getVoices', { value: _fakeGV, writable: true, configurable: true }); } catch(e) {}
+            _installVoices(window);
+            try { if (MW) MW.installVoices = _installVoices; } catch (eX) {}
 
 
 
@@ -9380,9 +9676,11 @@ if (!_STEALTH)     (function() {
 
 
 
-            [0, 50, 100, 200, 500].forEach(function(d) {
-                setTimeout(function() { try { ss.dispatchEvent(new Event('voiceschanged')); } catch(e) {} }, d);
-            });
+
+
+
+
+
         } catch(_) {}
     })();
 
@@ -9630,7 +9928,49 @@ if (!_STEALTH)     (function() {
 
 
 
-if (!_STEALTH)     (function() { try { var md = navigator.mediaDevices; if (!md || !md.enumerateDevices) return; /* [FIX instance-own-property-lies] on the prototype, not the instance */ var mdProto = Object.getPrototypeOf(md); var orig = mdProto.enumerateDevices; Object.defineProperty(mdProto, 'enumerateDevices', { writable: true, configurable: true, enumerable: true, value: _mn(function enumerateDevices() { return orig.call(this).then(function(r) { return r.map(function(d) { return { deviceId: d.deviceId, kind: d.kind, label: '', groupId: d.groupId }; }); }); }) }); } catch(_) {} })();
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+if (!_STEALTH)     (function() {
+    try {
+        var MDI = window.MediaDeviceInfo;
+        if (!MDI || !MDI.prototype) return;
+        var mdiProto = MDI.prototype;
+        var ld = Object.getOwnPropertyDescriptor(mdiProto, 'label');
+        if (ld && typeof ld.get === 'function') {
+            var natLabel = ld.get;
+            Object.defineProperty(mdiProto, 'label', {
+                get: _mn(function label() { natLabel.call(this); return ''; }, true),
+                set: ld.set, enumerable: ld.enumerable, configurable: ld.configurable
+            });
+        }
+        var td = Object.getOwnPropertyDescriptor(mdiProto, 'toJSON');
+        if (td && typeof td.value === 'function') {
+            var natToJSON = td.value;
+            Object.defineProperty(mdiProto, 'toJSON', {
+                value: _mn(function toJSON() {
+                    var o = natToJSON.call(this);
+                    try { if (o && typeof o === 'object' && 'label' in o) o.label = ''; } catch (eL) {}
+                    return o;
+                }),
+                writable: td.writable, enumerable: td.enumerable, configurable: td.configurable
+            });
+        }
+    } catch(_) {}
+})();
 
     if (!_FEAT.fonts) { /* fonts skip */ } else
 
@@ -9858,7 +10198,22 @@ if (!_STEALTH)     (function() {
             try {
                 var _OrigMO = window.MutationObserver;
                 if (typeof _OrigMO === 'function' && _OrigMO.prototype && typeof Reflect !== 'undefined') {
-                    var _MO = _mnCtor(function MutationObserver(callback) {
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                    var _moInner = function MutationObserver(callback) {
+                        if (!new.target) return _OrigMO.apply(this, arguments);
                         var cb = callback;
                         if (typeof cb === 'function') {
                             var inner = cb;
@@ -9870,9 +10225,12 @@ if (!_STEALTH)     (function() {
                                 return inner.call(this, keep, observer);
                             };
                         }
-                        return Reflect.construct(_OrigMO, [cb], new.target || _MO);
-                    }, 'MutationObserver', _OrigMO.length);
-                    _MO.prototype = _OrigMO.prototype;
+                        var moArgs = Array.prototype.slice.call(arguments);
+                        if (moArgs.length) moArgs[0] = cb;
+                        return Reflect.construct(_OrigMO, moArgs, new.target);
+                    };
+                    _moInner.prototype = _OrigMO.prototype;
+                    var _MO = _mnCtor(_moInner, 'MutationObserver', _OrigMO.length, _OrigMO);
                     try {
                         Object.defineProperty(_OrigMO.prototype, 'constructor',
                             { value: _MO, writable: true, configurable: true });
@@ -10194,12 +10552,16 @@ if (!_STEALTH)     (function() {
                         for (var i = 0; i < f.length; i++) if (sf[f[i]]) return false;
                         return true;
                     }
-                    var _FF = _mnCtor(function FontFace(family, source, descriptors) {
-                        var inst = Reflect.construct(OrigFF, arguments, new.target || _FF);
+
+
+                    var _ffInner = function FontFace(family, source, descriptors) {
+                        if (!new.target) return OrigFF.apply(this, arguments);
+                        var inst = Reflect.construct(OrigFF, arguments, new.target);
                         try { if (typeof source === 'string') _ffSrc.set(inst, source); } catch (eS) {}
                         return inst;
-                    }, 'FontFace', OrigFF.length);
-                    _FF.prototype = OrigFF.prototype;
+                    };
+                    _ffInner.prototype = OrigFF.prototype;
+                    var _FF = _mnCtor(_ffInner, 'FontFace', OrigFF.length, OrigFF);
                     try {
                         Object.defineProperty(OrigFF.prototype, 'constructor',
                             { value: _FF, writable: true, configurable: true });
@@ -12170,7 +12532,7 @@ if (!_STEALTH)     (function() {
                 } else if (wv.indexOf('amd') !== -1 || wv.indexOf('ati') !== -1) {
                     v = 'amd'; a = a || '';
                 } else {
-                    v = 'intel'; a = a || 'xe-lpg';
+                    v = 'intel'; a = a || 'gen-12lp';
                 }
             }
             return {
@@ -12455,7 +12817,13 @@ if (!_STEALTH)     (function() {
 
 
 
-        function _mcShim(_M) {
+
+
+
+
+
+
+        function _mediaCapsShim(_M) {
             try {
                 if (typeof MediaCapabilities === 'undefined' || !MediaCapabilities.prototype) return;
                 var mp = MediaCapabilities.prototype, o = mp.decodingInfo;
@@ -12583,8 +12951,12 @@ if (!_STEALTH)     (function() {
                     try {
                         var d = Object.getOwnPropertyDescriptor(proto, key);
                         if (!d || typeof d.get !== 'function') return;
+
+
+
+                        var nat = d.get;
                         Object.defineProperty(proto, key, {
-                            get: _M(({ [key]: function () { return read(this); } })[key], true),
+                            get: _M(({ [key]: function () { nat.call(this); return read(this); } })[key], true),
                             set: undefined,
                             enumerable: d.enumerable,
                             configurable: d.configurable
@@ -12617,7 +12989,12 @@ if (!_STEALTH)     (function() {
 
 
         function _maskShim() {
-            var _nfs = new WeakSet();
+
+
+
+
+
+            var _nns = new WeakMap();
             var _nts = Function.prototype.toString;
             var _sfu = (function () {
                 try {
@@ -12664,20 +13041,26 @@ if (!_STEALTH)     (function() {
                 }
                 var fts = new Proxy(_nts, {
                     apply: function (t, th, a) {
-                        if (th === px || (th && _nfs.has(th))) return ns;
+                        if (th === px) return ns;
+                        var o = th ? _nns.get(th) : undefined;
+                        if (o !== undefined) return o;
                         return _nts.call(th);
                     },
                     get: function (t, p) {
                         if (p === 'name') return 'toString';
                         if (p === 'length') return 0;
-                        if (p === 'toString') {
-                            return function toString() { return 'function toString() { [native code] }'; };
-                        }
+
+
+
+
+
+
+                        if (p === 'toString') return fts;
                         if (p === 'arguments' || p === 'caller') _thr();
                         return Reflect.get(t, p);
                     }
                 });
-                try { _nfs.add(fts); } catch (e) {}
+                try { _nns.set(fts, 'function toString() { [native code] }'); } catch (e) {}
                 px = new Proxy(_tgtf(nm), {
                     apply: function (t, th, a) { return Reflect.apply(f, th, a); },
                     construct: function () { throw new TypeError(nm + ' is not a constructor'); },
@@ -12720,12 +13103,24 @@ if (!_STEALTH)     (function() {
                         }
                         try { return Reflect.setPrototypeOf(t, V); } catch (e) { return false; }
                     },
-                    defineProperty: function () { return false; },
-                    deleteProperty: function () { return false; }
+
+
+
+
+                    defineProperty: function (t, p, d) {
+                        try { return Reflect.defineProperty(t, p, d); } catch (e) { return false; }
+                    },
+                    deleteProperty: function (t, p) {
+                        try { return Reflect.deleteProperty(t, p); } catch (e) { return false; }
+                    }
                 });
-                _nfs.add(px);
+                _nns.set(px, ns);
                 return px;
             }
+
+
+            _M.nsOf = function (th) { return th ? _nns.get(th) : undefined; };
+            _M.reg = function (f, str) { try { _nns.set(f, str); } catch (e) {} };
             return _M;
         }
 
@@ -12748,41 +13143,10 @@ if (!_STEALTH)     (function() {
 
 
 
-        function _intlShim(L, _M) {
+        function _intlShim(L, _M, _MC) {
             try {
 
-
-
-                function _MC(ctor, nm, len) {
-                    var ns = 'function ' + nm + '() { [native code] }';
-
-
-                    var fts = _M(({ toString: function toString() { return ns; } }).toString);
-                    var don = function () {};
-                    var px = new Proxy(don, {
-                        construct: function (_t, a, nt) { return Reflect.construct(ctor, a, nt === px ? ctor : nt); },
-                        apply: function (_t, th, a) { return Reflect.apply(ctor, th, a); },
-                        get: function (_t, p) {
-                            if (p === 'toString') return fts;
-                            if (p === 'prototype') return ctor.prototype;
-                            if (p === 'name') return nm;
-                            if (p === 'length') return len;
-                            return Reflect.get(ctor, p, ctor);
-                        },
-                        getOwnPropertyDescriptor: function (_t, p) {
-                            if (p === 'toString') return undefined;
-                            if (p === 'length') return { value: len, writable: false, enumerable: false, configurable: true };
-                            return Reflect.getOwnPropertyDescriptor(ctor, p);
-                        },
-                        ownKeys: function () { return Reflect.ownKeys(ctor).filter(function (k) { return k !== 'toString'; }); },
-                        has: function (_t, p) { return p === 'toString' || Reflect.has(ctor, p); },
-                        getPrototypeOf: function () { return Reflect.getPrototypeOf(ctor); },
-                        setPrototypeOf: function () { return false; },
-                        defineProperty: function (_t, p, d) { return Reflect.defineProperty(ctor, p, d); },
-                        deleteProperty: function () { return false; }
-                    });
-                    return px;
-                }
+                var _LEG = { Collator: 1, DateTimeFormat: 1, NumberFormat: 1 };
 
 
                 var _n = Number.prototype.toLocaleString;
@@ -12809,10 +13173,16 @@ if (!_STEALTH)     (function() {
                         if (!O) return;
                         var ro = O.prototype.resolvedOptions;
                         var C = function (loc, opts) {
+
+
+
+
+
+                            if (!new.target && !_LEG[name]) return O.apply(this, arguments);
                             var f = Array.isArray(loc) ? loc[0] : loc;
                             var d = (loc == null || loc === '');
                             var own = d || (typeof f === 'string' && f.toLowerCase() === String(L).toLowerCase());
-                            var i = Reflect.construct(O, [d ? L : loc, opts], C);
+                            var i = Reflect.construct(O, [d ? L : loc, opts], new.target || C);
                             if (own) { try { _IW.add(i); } catch (e2) {} }
                             return i;
                         };
@@ -12825,8 +13195,7 @@ if (!_STEALTH)     (function() {
 
 
 
-                        Intl[name] = _MC(C, name, O.length);
-                        Intl[name].prototype = O.prototype;
+                        Intl[name] = (typeof _MC === 'function') ? _MC(C, name, O.length, O.prototype, O) : C;
                         O.prototype.resolvedOptions = _M(function resolvedOptions() {
 
 
@@ -12914,7 +13283,24 @@ if (!_STEALTH)     (function() {
 
 
 
-            function n(d, w, h, ox, oy) {
+
+
+
+            function su(v, a) {
+                var p = Math.floor((v * a * 2 + 255) / 510);
+                if (p > a) p = a;
+                var f = Math.fround, k = f(1 / 255);
+                var y = f(f(f(p * k) * f(1 / f(a * k))) * 255);
+                var fl = Math.floor(y), fr = y - fl;
+                var o = fr > 0.5 ? fl + 1 : (fr < 0.5 ? fl : ((fl & 1) ? fl + 1 : fl));
+                return o > 255 ? 255 : o;
+            }
+
+
+
+
+
+            function n(d, w, h, ox, oy, um) {
                 ox = ox || 0; oy = oy || 0;
 
 
@@ -12922,10 +13308,14 @@ if (!_STEALTH)     (function() {
                 for (var ly = 0; ly < h; ly++) {
                     for (var lx = 0; lx < w; lx++) {
                         var i = (ly * w + lx) * 4;
+                        var a = d[i + 3];
+                        if (um && a === 0) continue;
                         var hh = hp(ox + lx, oy + ly, SEED);
-                        d[i]     = Math.max(0, Math.min(255, d[i]     + ((hh & 3) - 1)));
-                        d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + ((hh >>> 4 & 3) - 1)));
-                        d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + ((hh >>> 8 & 3) - 1)));
+                        var nr = Math.max(0, Math.min(255, d[i]     + ((hh & 3) - 1)));
+                        var ng = Math.max(0, Math.min(255, d[i + 1] + ((hh >>> 4 & 3) - 1)));
+                        var nb = Math.max(0, Math.min(255, d[i + 2] + ((hh >>> 8 & 3) - 1)));
+                        if (um && a < 255) { nr = su(nr, a); ng = su(ng, a); nb = su(nb, a); }
+                        d[i] = nr; d[i + 1] = ng; d[i + 2] = nb;
                     }
                 }
             }
@@ -13036,7 +13426,7 @@ if (!_STEALTH)     (function() {
 
 
                                 var pre0 = { width: r.width, height: r.height, data: r.data.slice() };
-                                n(r.data, r.width, r.height, ox, oy);
+                                n(r.data, r.width, r.height, ox, oy, true);
                                 var exX = Math.max(0, ox - 1), exY = Math.max(0, oy - 1);
                                 var exX2 = Math.min(cw, ox + r.width + 1), exY2 = Math.min(chh, oy + r.height + 1);
                                 var ex = null;
@@ -13141,7 +13531,7 @@ if (!_STEALTH)     (function() {
 
 
                                     var pre = { width: d.width, height: d.height, data: d.data.slice() };
-                                    n(d.data, d.width, d.height, 0, 0);
+                                    n(d.data, d.width, d.height, 0, 0, true);
                                     rfe(d, 0, 0, pre, 0, 0);
                                     cc.putImageData(d, 0, 0);
                                     target = copy;
@@ -13751,7 +14141,7 @@ if (!_STEALTH)     (function() {
 
 
 
-        function _tzShim(BASE, RULE, STD, DST, TZ, _M, LOC) {
+        function _tzShim(BASE, RULE, STD, DST, TZ, _M, LOC, _MC) {
 
 
 
@@ -14243,35 +14633,12 @@ if (!_STEALTH)     (function() {
 
 
 
-            function _maskCtor(inner, nm, len, proto, keys) {
-                var ns = 'function ' + nm + '() { [native code] }';
-                var fts = _M(({ toString: function toString() { return ns; } }).toString);
-                var px = new Proxy(function () {}, {
-                    construct: function (_t, a, nt) { return Reflect.construct(inner, a, nt === px ? inner : nt); },
-                    apply: function (_t, th, a) { return Reflect.apply(inner, th, a); },
-                    get: function (_t, p) {
-                        if (p === 'toString') return fts;
-                        if (p === 'prototype') return proto;
-                        if (p === 'name') return nm;
-                        if (p === 'length') return len;
-                        return Reflect.get(inner, p, inner);
-                    },
-                    getOwnPropertyDescriptor: function (_t, p) {
-                        if (p === 'prototype') return { value: proto, writable: false, enumerable: false, configurable: false };
-                        if (p === 'name') return { value: nm, writable: false, enumerable: false, configurable: true };
-                        if (p === 'length') return { value: len, writable: false, enumerable: false, configurable: true };
-                        return Reflect.getOwnPropertyDescriptor(inner, p);
-                    },
-                    has: function (_t, p) { return Reflect.has(inner, p); },
-                    ownKeys: function () { return keys; },
-                    getPrototypeOf: function () { return Function.prototype; }
-                });
-                return px;
-            }
+
+
+
 
             try {
-                var _px = _maskCtor(_DateCtor, 'Date', 7, _OrigProto,
-                    ['length', 'name', 'prototype', 'UTC', 'now', 'parse']);
+                var _px = _MC(_DateCtor, 'Date', 7, _OrigProto, _OrigDate);
 
 
 
@@ -14340,8 +14707,8 @@ if (!_STEALTH)     (function() {
                     };
                     _DTFCtor.prototype = _dtfProto;
                     if (_ODTF.supportedLocalesOf) _DTFCtor.supportedLocalesOf = _ODTF.supportedLocalesOf;
-                    Intl.DateTimeFormat = _maskCtor(_DTFCtor, 'DateTimeFormat', _ODTF.length, _dtfProto,
-                        ['length', 'name', 'prototype', 'supportedLocalesOf']);
+                    Intl.DateTimeFormat = (typeof _MC === 'function')
+                        ? _MC(_DTFCtor, 'DateTimeFormat', _ODTF.length, _dtfProto, _ODTF) : _DTFCtor;
                 }
             } catch (eDtf) {}
         }
@@ -14598,14 +14965,14 @@ if (!_STEALTH)     (function() {
 
 
 
-                (_on('navigator')) ? ('(' + _intlShim.toString() + ')(' + intlLoc + ',_M);') : '',
+                (_on('navigator')) ? ('(' + _intlShim.toString() + ')(' + intlLoc + ',_M,_MC);') : '',
 
 
                 (_on('navigator')) ? ('(' + _uachShim.toString() + ')(' + JSON.stringify(String(_chMajor)) + ',' +
                     _chPlat + ',' + _chPv + ',' + _chArch + ',' + _chBit + ',_M,' + (_hw ? 'true' : 'false') + ');') : '',
 
                 (_on('timezone')) ? ('(' + _tzShim.toString() + ')(' + zone[0] + ',' + zone[1] + ',' +
-                    JSON.stringify(zone[2]) + ',' + JSON.stringify(zone[3]) + ',' + tz + ',_M,' + lang + ');') : '',
+                    JSON.stringify(zone[2]) + ',' + JSON.stringify(zone[3]) + ',' + tz + ',_M,' + lang + ',_MC);') : '',
 
 
 
@@ -14639,7 +15006,7 @@ if (!_STEALTH)     (function() {
 
 
 
-                (_on('webgl') && !_hw && _P().hwAv1Decode === false) ? ('(' + _mcShim.toString() + ')(_M);') : '',
+                (_on('webgl') && !_hw && _P().hwAv1Decode === false) ? ('(' + _mediaCapsShim.toString() + ')(_M);') : '',
 
 
                 loc ? ('(' + _locShim.toString() + ')(' + loc + ',_M);') : '',
@@ -15571,30 +15938,70 @@ if (!_STEALTH)     (function() {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
         function _mcShim(_M) {
-            return function _maskCtor(inner, nm, len, proto) {
+            var _hop = Object.prototype.hasOwnProperty;
+            return function _maskCtor(inner, nm, len, proto, orig) {
                 var ns = 'function ' + nm + '() { [native code] }';
-                var fts = _M(({ toString: function toString() { return ns; } }).toString);
-                var px = new Proxy(function () {}, {
+                var px;
+
+
+
+
+                var fts = _M(function toString() {}).toString;
+                var src = (typeof orig === 'function') ? orig : null;
+                var don = function () {};
+                try { Object.defineProperty(don, 'length', { value: len, writable: false, enumerable: false, configurable: true }); } catch (e) {}
+                try { Object.defineProperty(don, 'name', { value: nm, writable: false, enumerable: false, configurable: true }); } catch (e) {}
+                var ks = [];
+                try { ks = Reflect.ownKeys(src || inner); } catch (e) {}
+                for (var i = 0; i < ks.length; i++) {
+                    var k = ks[i];
+                    if (k === 'length' || k === 'name' || k === 'prototype' || k === 'arguments' || k === 'caller') continue;
+                    try {
+                        var d = Reflect.getOwnPropertyDescriptor(src || inner, k);
+                        if (!d) continue;
+                        if (src && ('value' in d) && _hop.call(inner, k)) d.value = inner[k];
+                        Object.defineProperty(don, k, d);
+                    } catch (e) {}
+                }
+                var pd = null;
+                try { pd = src ? Reflect.getOwnPropertyDescriptor(src, 'prototype') : null; } catch (e) {}
+                try { Object.defineProperty(don, 'prototype', { value: proto, writable: pd ? !!pd.writable : false }); } catch (e) {}
+                px = new Proxy(don, {
                     construct: function (_t, a, nt) { return Reflect.construct(inner, a, nt === px ? inner : nt); },
                     apply: function (_t, th, a) { return Reflect.apply(inner, th, a); },
-                    get: function (_t, p) {
-                        if (p === 'toString') return fts;
-                        if (p === 'prototype') return proto;
-                        if (p === 'name') return nm;
-                        if (p === 'length') return len;
-                        return Reflect.get(inner, p, inner);
-                    },
-                    getOwnPropertyDescriptor: function (_t, p) {
-                        if (p === 'prototype') return { value: proto, writable: false, enumerable: false, configurable: false };
-                        if (p === 'name') return { value: nm, writable: false, enumerable: false, configurable: true };
-                        if (p === 'length') return { value: len, writable: false, enumerable: false, configurable: true };
-                        return Reflect.getOwnPropertyDescriptor(inner, p);
-                    },
-                    has: function (_t, p) { return Reflect.has(inner, p); },
-                    ownKeys: function () { return ['length', 'name', 'prototype']; },
-                    getPrototypeOf: function () { return Function.prototype; }
+                    get: function (t, p, rc) {
+                        if (p === 'toString' && !_hop.call(t, 'toString')) return fts;
+                        return Reflect.get(t, p, rc);
+                    }
                 });
+                try {
+                    var cd = proto ? Object.getOwnPropertyDescriptor(proto, 'constructor') : null;
+                    if (cd && ('value' in cd) && cd.configurable && (cd.value === src || cd.value === inner)) {
+                        cd.value = px;
+                        Object.defineProperty(proto, 'constructor', cd);
+                    }
+                } catch (e) {}
+                if (_M.reg) _M.reg(px, ns);
                 return px;
             };
         }
@@ -15635,16 +16042,25 @@ if (!_STEALTH)     (function() {
                 function wrapCtor(Ctor, nm) {
                     if (typeof Ctor !== 'function') return;
                     var inner = function (url, opts) {
+
+
+
+
+
+                        if (!new.target) return Ctor.apply(this, arguments);
+                        var _nt = (new.target === inner) ? Ctor : new.target;
+                        var _av = arguments;
+                        if (_av.length < 1) return Reflect.construct(Ctor, _av, _nt);
                         var patch = null;
                         try { var _b = _wbag(); patch = (_b && _b.u) || null; } catch (e0) {}
-                        if (!patch || !url) return Reflect.construct(Ctor, [url, opts], Ctor);
+                        if (!patch || !url) return Reflect.construct(Ctor, _av, _nt);
                         var bu = null;
                         try {
                             var href = (url && url.href) ? String(url.href) : String(url);
                             var abs = new URL(href, self.location.href).href;
 
                             if (href.indexOf('blob:') !== 0 && new URL(abs).origin !== self.location.origin) {
-                                return Reflect.construct(Ctor, [url, opts], Ctor);
+                                return Reflect.construct(Ctor, _av, _nt);
                             }
                             var src = null;
                             try {
@@ -15653,7 +16069,7 @@ if (!_STEALTH)     (function() {
                                 x.send();
                                 if (x.status === 0 || (x.status >= 200 && x.status < 300)) src = x.responseText;
                             } catch (e1) {}
-                            if (src && src.indexOf(MARK) !== -1) return Reflect.construct(Ctor, [url, opts], Ctor);
+                            if (src && src.indexOf(MARK) !== -1) return Reflect.construct(Ctor, _av, _nt);
                             var head = '(function(){var _v=' + ('{u:' + JSON.stringify(patch) + ',l:' + JSON.stringify(abs) + '}') + ';try{self.addEventListener("js.runtime.bridge.v2.w",function(e){try{if(e&&e.detail&&!e.detail.v)e.detail.v=_v;}catch(_a){}},true);}catch(_b){}})();';
                             var body;
                             if (opts && opts.type === 'module') {
@@ -15711,16 +16127,16 @@ if (!_STEALTH)     (function() {
                                     _bu = (_t && typeof _t !== 'string') ? _t : bu;
                                 }
                             } catch (eTt) { _bu = bu; }
-                            var w = Reflect.construct(Ctor, [_bu, opts], Ctor);
+                            var w = Reflect.construct(Ctor, [_bu, opts], _nt);
                             setTimeout(function () { try { URL.revokeObjectURL(bu); } catch (e2) {} }, 8000);
                             return w;
                         } catch (e) {
                             try { if (bu) URL.revokeObjectURL(bu); } catch (e3) {}
-                            return Reflect.construct(Ctor, [url, opts], Ctor);
+                            return Reflect.construct(Ctor, _av, _nt);
                         }
                     };
                     inner.prototype = Ctor.prototype;
-                    try { self[nm] = _MC(inner, nm, Ctor.length, Ctor.prototype); }
+                    try { self[nm] = _MC(inner, nm, Ctor.length, Ctor.prototype, Ctor); }
                     catch (e4) { try { self[nm] = inner; } catch (e5) {} }
                 }
                 wrapCtor(self.Worker, 'Worker');
@@ -15934,6 +16350,17 @@ if (!_STEALTH)     (function() {
             Object.defineProperty(_swProto, 'register', {
               writable: true, configurable: true, enumerable: true,
               value: _mnRef(function register(scriptURL, options = undefined) {
+
+
+
+
+
+
+
+
+
+
+                if (this !== _swSelf || arguments.length < 1) return _swReg.apply(this, arguments);
                 try {
                     if (options && options.type === 'module') return _origReg(scriptURL, options);
                     if (_ttSkipBlobWrap || _isBlobBlocked()) return _origReg(scriptURL, options);
@@ -16231,7 +16658,6 @@ if (!_STEALTH)     (function() {
                 timestamp: Date.now()
             };
         }
-        var _clear = navigator.geolocation.clearWatch.bind(navigator.geolocation);
         var _watchTimers = Object.create(null);
         var _wid = 1;
 
@@ -16285,6 +16711,31 @@ if (!_STEALTH)     (function() {
 
 
         var _geoProto = Object.getPrototypeOf(navigator.geolocation);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+        var _natGetU = _geoProto.getCurrentPosition;
+        var _natWatchU = _geoProto.watchPosition;
+        var _natClearU = _geoProto.clearWatch;
+        function _geoRefused(self, args) {
+            try { _natClearU.call(self, 0); } catch (eB) { return true; }
+            if (args.length < 1 || typeof args[0] !== 'function') return true;
+            if (args.length > 1 && args[1] != null && typeof args[1] !== 'function') return true;
+            if (args.length > 2 && args[2] != null && typeof args[2] !== 'object' &&
+                typeof args[2] !== 'function') return true;
+            return false;
+        }
         function _geoDef(name, fn) {
             try {
                 Object.defineProperty(_geoProto, name, {
@@ -16293,6 +16744,7 @@ if (!_STEALTH)     (function() {
             } catch (e) {}
         }
         _geoDef('getCurrentPosition', _mnRef(function getCurrentPosition(success, error = undefined, options = undefined) {
+            if (_geoRefused(this, arguments)) return _natGetU.apply(this, arguments);
             _permThen(function (state) {
                 if (state === 'denied') {
                     try {
@@ -16328,6 +16780,7 @@ if (!_STEALTH)     (function() {
 
 
         _geoDef('watchPosition', _mnRef(function watchPosition(success, error = undefined, options = undefined) {
+            if (_geoRefused(this, arguments)) return _natWatchU.apply(this, arguments);
             var id = _wid++;
             _watchTimers[id] = 0;
             _permThen(function (state) {
@@ -16357,11 +16810,13 @@ if (!_STEALTH)     (function() {
 
 
         _geoDef('clearWatch', _mnRef(function clearWatch(id) {
+
+
+            _natClearU.apply(this, arguments);
             if (Object.prototype.hasOwnProperty.call(_watchTimers, id)) {
                 try { if (_watchTimers[id]) clearInterval(_watchTimers[id]); } catch (e) {}
                 delete _watchTimers[id];
             }
-            try { _clear(id); } catch (e) {}
         }));
     } catch (e) {}
 })();

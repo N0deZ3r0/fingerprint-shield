@@ -203,7 +203,49 @@ if (!_STEALTH)     (function() {
 // success path is NOT the fix for that: enumerateDevices without permission reports one
 // entry per KIND present, and claiming a camera the machine does not have is refutable by
 // one getUserMedia call.
-if (!_STEALTH)     (function() { try { var md = navigator.mediaDevices; if (!md || !md.enumerateDevices) return; /* [FIX instance-own-property-lies] on the prototype, not the instance */ var mdProto = Object.getPrototypeOf(md); var orig = mdProto.enumerateDevices; Object.defineProperty(mdProto, 'enumerateDevices', { writable: true, configurable: true, enumerable: true, value: _mn(function enumerateDevices() { return orig.call(this).then(function(r) { return r.map(function(d) { return { deviceId: d.deviceId, kind: d.kind, label: '', groupId: d.groupId }; }); }); }) }); } catch(_) {} })();
+// [FIX enumeratedevices-returned-plain-objects] The list used to be rebuilt as plain
+// objects to blank the labels, and a plain object is not a device. Measured against clean
+// Chromium 151, enumerateDevices() with no permission granted:
+//
+//                                    clean                          ours
+//   Object.prototype.toString(d)     [object InputDeviceInfo]       [object Object]
+//   d instanceof MediaDeviceInfo     true                           false
+//   typeof d.toJSON                  "function"                     "undefined"
+//   typeof d.getCapabilities         "function" (inputs)            "undefined"
+//
+// — a tamper test in one line, and `getCapabilities()` is what a call page's device picker
+// asks for, so the page threw. The devices are the browser's own objects now, and the label
+// is blanked where it is read: the prototype getter, which calls the native first for its
+// brand check, and toJSON, whose native reads the label in C++ rather than through the
+// getter. Without a permission grant the native label is '' already, so nothing changes
+// there at all.
+if (!_STEALTH)     (function() {
+    try {
+        var MDI = window.MediaDeviceInfo;
+        if (!MDI || !MDI.prototype) return;
+        var mdiProto = MDI.prototype;
+        var ld = Object.getOwnPropertyDescriptor(mdiProto, 'label');
+        if (ld && typeof ld.get === 'function') {
+            var natLabel = ld.get;
+            Object.defineProperty(mdiProto, 'label', {
+                get: _mn(function label() { natLabel.call(this); return ''; }, true),
+                set: ld.set, enumerable: ld.enumerable, configurable: ld.configurable
+            });
+        }
+        var td = Object.getOwnPropertyDescriptor(mdiProto, 'toJSON');
+        if (td && typeof td.value === 'function') {
+            var natToJSON = td.value;
+            Object.defineProperty(mdiProto, 'toJSON', {
+                value: _mn(function toJSON() {
+                    var o = natToJSON.call(this);
+                    try { if (o && typeof o === 'object' && 'label' in o) o.label = ''; } catch (eL) {}
+                    return o;
+                }),
+                writable: td.writable, enumerable: td.enumerable, configurable: td.configurable
+            });
+        }
+    } catch(_) {}
+})();
 
     if (!_FEAT.fonts) { /* fonts skip */ } else
     // ===== FONTS =====
@@ -431,7 +473,22 @@ if (!_STEALTH)     (function() {
             try {
                 var _OrigMO = window.MutationObserver;
                 if (typeof _OrigMO === 'function' && _OrigMO.prototype && typeof Reflect !== 'undefined') {
-                    var _MO = _mnCtor(function MutationObserver(callback) {
+                    // [FIX dom-constructors-ran-without-new] Two answers a WebIDL constructor
+                    // gives that this one did not, measured against clean Chromium 151:
+                    //
+                    //   MutationObserver(fn)     clean: TypeError "Please use the 'new'
+                    //                            operator…"   ours: a working observer
+                    //   new MutationObserver()   clean: "1 argument required, but only 0
+                    //                            present."    ours: "parameter 1 is not of
+                    //                            type 'Function'."
+                    //
+                    // The first because the proxy's apply trap reaches this function and it
+                    // constructed anyway; the second because it always passed ONE argument.
+                    // Both are now the native's own errors: without `new` the native is called
+                    // as a function, which throws exactly what a clean browser throws, and the
+                    // argument list keeps its length.
+                    var _moInner = function MutationObserver(callback) {
+                        if (!new.target) return _OrigMO.apply(this, arguments);
                         var cb = callback;
                         if (typeof cb === 'function') {
                             var inner = cb;
@@ -443,9 +500,12 @@ if (!_STEALTH)     (function() {
                                 return inner.call(this, keep, observer);
                             };
                         }
-                        return Reflect.construct(_OrigMO, [cb], new.target || _MO);
-                    }, 'MutationObserver', _OrigMO.length);
-                    _MO.prototype = _OrigMO.prototype;
+                        var moArgs = Array.prototype.slice.call(arguments);
+                        if (moArgs.length) moArgs[0] = cb;
+                        return Reflect.construct(_OrigMO, moArgs, new.target);
+                    };
+                    _moInner.prototype = _OrigMO.prototype;
+                    var _MO = _mnCtor(_moInner, 'MutationObserver', _OrigMO.length, _OrigMO);
                     try {
                         Object.defineProperty(_OrigMO.prototype, 'constructor',
                             { value: _MO, writable: true, configurable: true });
@@ -767,12 +827,16 @@ if (!_STEALTH)     (function() {
                         for (var i = 0; i < f.length; i++) if (sf[f[i]]) return false;
                         return true;
                     }
-                    var _FF = _mnCtor(function FontFace(family, source, descriptors) {
-                        var inst = Reflect.construct(OrigFF, arguments, new.target || _FF);
+                    // [FIX dom-constructors-ran-without-new] As MutationObserver in this file:
+                    // FontFace('x', 'local(y)') without `new` used to construct a face.
+                    var _ffInner = function FontFace(family, source, descriptors) {
+                        if (!new.target) return OrigFF.apply(this, arguments);
+                        var inst = Reflect.construct(OrigFF, arguments, new.target);
                         try { if (typeof source === 'string') _ffSrc.set(inst, source); } catch (eS) {}
                         return inst;
-                    }, 'FontFace', OrigFF.length);
-                    _FF.prototype = OrigFF.prototype;
+                    };
+                    _ffInner.prototype = OrigFF.prototype;
+                    var _FF = _mnCtor(_ffInner, 'FontFace', OrigFF.length, OrigFF);
                     try {
                         Object.defineProperty(OrigFF.prototype, 'constructor',
                             { value: _FF, writable: true, configurable: true });
